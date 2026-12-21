@@ -1,0 +1,75 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #0b0d10;
+    font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    -webkit-user-select: none;
+    user-select: none;
+    touch-action: manipulation;
+  }
+}
+
+.font-display {
+  font-family: "Barlow Condensed", system-ui, sans-serif;
+}
+
+.font-mono-num {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.hud-surface {
+  background: rgba(11, 14, 19, 0.84);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.hud-surface-strong {
+  background: rgba(11, 14, 19, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.touch-control {
+  touch-action: none;
+  -webkit-touch-callout: none;
+}
+
+/* Smooth fade-in for transient popups */
+@keyframes toastPop {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, 10px) scale(0.95);
+  }
+  15% {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+  85% {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -8px) scale(0.98);
+  }
+}
+
+.animate-toast-pop {
+  animation: toastPop 2.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes subtleGlow {
+  0%, 100% {
+    opacity: 0.85;
+  }
+  50% {
+    opacity: 1;
+  }
+}

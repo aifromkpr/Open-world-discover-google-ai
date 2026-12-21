@@ -1,0 +1,6 @@
+{
+  "name": "Battle Drive",
+  "description": "Open-world 3D tactical driving and drifting game with 4 vehicles, wide golden-hour highways, off-road dirt trails, air-drop supply crates, and rival vehicle takedowns.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
