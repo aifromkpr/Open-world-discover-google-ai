@@ -52,6 +52,19 @@ export interface BridgeSpec {
   deckHeight: number;
 }
 
+export interface EnvironmentStyle {
+  grassColor: string;
+  terrainColor: string;
+  roadColor: string;
+  skyColor: string;
+  fogColor: string;
+  buildingColor: string;
+  timeOfDay: 'day' | 'sunset' | 'night';
+  waterReflections: boolean;
+  ambientOcclusion: boolean;
+  drawDistance: 'near' | 'normal' | 'far';
+}
+
 export interface WorldData {
   group: THREE.Group;
   roads: RoadPath[];
@@ -71,6 +84,8 @@ export interface WorldData {
   isDeepWater: (x: number, z: number) => boolean;
   findNearestRoadPoint: (x: number, z: number) => { x: number; z: number; yaw: number };
   updateWater: (timeSec: number) => void;
+  updateNearPlayer?: (x: number, z: number) => void;
+  applyEnvironmentStyle?: (style: EnvironmentStyle) => void;
   dispose: () => void;
 }
 
@@ -452,12 +467,15 @@ export function buildOpenWorld(textures: ProceduralTextureSet): WorldData {
       const half = road.width * 0.5;
       if (road.kind === 'asphalt') {
         if (d <= half * 0.82) return 'asphalt';
-        if (d <= half) return 'shoulder';
+        if (d <= half) return 'gravel';
       } else if (d <= half) {
         onDirt = true;
       }
     }
-    return onDirt ? 'dirt' : 'grass';
+    if (onDirt) return 'dirt';
+    const th = terrainOnlyHeightAt(x, z);
+    if (th < WATER_LEVEL + 2.4) return 'sand';
+    return 'grass';
   }
 
   function findNearestRoadPoint(x: number, z: number): { x: number; z: number; yaw: number } {
@@ -484,19 +502,21 @@ export function buildOpenWorld(textures: ProceduralTextureSet): WorldData {
     return { x: bx, z: bz, yaw: byaw };
   }
 
-  // 3. Golden-Hour Sunset Sky Dome
+  // 3. Realistic Atmospheric Sky Dome (Daylight Blue / Sunset / Night)
   const skyGeo = new THREE.SphereGeometry(860, 32, 20);
+  const skyUniforms = {
+    topColor: { value: new THREE.Color(0x2d69a8) },
+    midColor: { value: new THREE.Color(0x6fa4d4) },
+    horizonColor: { value: new THREE.Color(0xb6cfe3) },
+    sunColor: { value: new THREE.Color(0xfff6e0) },
+    sunDir: { value: new THREE.Vector3(0.55, 0.62, -0.56).normalize() },
+    starStrength: { value: 0.0 },
+  };
   const skyMat = new THREE.ShaderMaterial({
     side: THREE.BackSide,
     depthWrite: false,
     fog: false,
-    uniforms: {
-      topColor: { value: new THREE.Color(0x2a486e) },
-      midColor: { value: new THREE.Color(0xb89074) },
-      horizonColor: { value: new THREE.Color(0xe6be8a) },
-      sunColor: { value: new THREE.Color(0xfff0c4) },
-      sunDir: { value: new THREE.Vector3(0.72, 0.22, -0.66).normalize() },
-    },
+    uniforms: skyUniforms,
     vertexShader: `
       varying vec3 vWorldDir;
       void main() {
@@ -511,15 +531,26 @@ export function buildOpenWorld(textures: ProceduralTextureSet): WorldData {
       uniform vec3 horizonColor;
       uniform vec3 sunColor;
       uniform vec3 sunDir;
+      uniform float starStrength;
       varying vec3 vWorldDir;
       void main() {
-        float h = clamp(vWorldDir.y, 0.0, 1.0);
-        vec3 col = mix(horizonColor, midColor, smoothstep(0.0, 0.25, h));
-        col = mix(col, topColor, smoothstep(0.22, 0.85, h));
-        float sunAmt = max(dot(normalize(vWorldDir), sunDir), 0.0);
-        col += sunColor * pow(sunAmt, 6.0) * 0.34;
-        col += vec3(1.0, 0.88, 0.65) * pow(sunAmt, 42.0) * 0.65;
-        col += vec3(1.85, 1.55, 1.15) * smoothstep(0.9965, 0.9988, sunAmt);
+        vec3 dir = normalize(vWorldDir);
+        float h = clamp(dir.y, 0.0, 1.0);
+        vec3 col = mix(horizonColor, midColor, smoothstep(0.0, 0.28, h));
+        col = mix(col, topColor, smoothstep(0.24, 0.88, h));
+        // Soft natural cloud wisps (zero extra texture fetch!)
+        float c1 = sin(dir.x * 7.5 + dir.z * 3.1) * cos(dir.z * 6.2 - dir.x * 2.4);
+        float cloud = smoothstep(0.25, 0.85, c1) * smoothstep(0.06, 0.35, h) * (1.0 - smoothstep(0.65, 0.95, h));
+        col = mix(col, mix(horizonColor, vec3(0.95, 0.97, 1.0), 0.55), cloud * (0.22 * (1.0 - starStrength * 0.8)));
+        float sunAmt = max(dot(dir, sunDir), 0.0);
+        col += sunColor * pow(sunAmt, 7.0) * 0.28;
+        col += sunColor * pow(sunAmt, 48.0) * 0.55;
+        col += sunColor * 1.45 * smoothstep(0.9965, 0.9988, sunAmt);
+        // Subtle procedural night stars when in Night mode
+        if (starStrength > 0.01) {
+          float s = fract(sin(dot(floor(dir * 260.0), vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+          col += vec3(0.85, 0.92, 1.0) * step(0.9968, s) * starStrength * smoothstep(0.08, 0.45, h);
+        }
         gl_FragColor = vec4(col, 1.0);
       }
     `,
@@ -527,15 +558,18 @@ export function buildOpenWorld(textures: ProceduralTextureSet): WorldData {
   group.add(new THREE.Mesh(skyGeo, skyMat));
   disposable.push(skyGeo, skyMat);
 
-  // 4. Shimmering Animated Golden-Hour Ocean Surface
+  // 4. Natural Coastal Ocean Surface (toggleable Fresnel sky reflection & matching fog)
   const waterGeo = new THREE.PlaneGeometry(1600, 1600, 1, 1);
   waterGeo.rotateX(-Math.PI / 2);
   const waterUniforms = {
     uTime: { value: 0 },
-    uDeepColor: { value: new THREE.Color(0x1e4c63) },
-    uShallowColor: { value: new THREE.Color(0x3a7a85) },
-    uSunColor: { value: new THREE.Color(0xffdfa6) },
-    uSunDir: { value: new THREE.Vector3(0.72, 0.22, -0.66).normalize() },
+    uDeepColor: { value: new THREE.Color(0x164a66) },
+    uShallowColor: { value: new THREE.Color(0x2f7f98) },
+    uSunColor: { value: new THREE.Color(0xfff1d4) },
+    uFogColor: { value: new THREE.Color(0xa8c3d8) },
+    uSkyColor: { value: new THREE.Color(0x6fa4d4) },
+    uSunDir: { value: new THREE.Vector3(0.55, 0.62, -0.56).normalize() },
+    uReflectEnabled: { value: 1.0 },
   };
   const waterMat = new THREE.ShaderMaterial({
     uniforms: waterUniforms,
@@ -553,24 +587,28 @@ export function buildOpenWorld(textures: ProceduralTextureSet): WorldData {
       uniform vec3 uDeepColor;
       uniform vec3 uShallowColor;
       uniform vec3 uSunColor;
+      uniform vec3 uFogColor;
+      uniform vec3 uSkyColor;
       uniform vec3 uSunDir;
+      uniform float uReflectEnabled;
       varying vec3 vWorldPos;
       void main() {
         vec2 p = vWorldPos.xz;
         float w1 = sin(p.x * 0.08 + uTime * 1.1) * cos(p.y * 0.07 - uTime * 0.85);
         float w2 = sin(p.x * 0.19 - p.y * 0.15 + uTime * 1.6) * 0.5;
-        vec3 n = normalize(vec3(w1 * 0.06 + w2 * 0.04, 1.0, (w1 - w2) * 0.05));
+        vec3 n = normalize(vec3(w1 * 0.055 + w2 * 0.035, 1.0, (w1 - w2) * 0.045));
         vec3 viewDir = normalize(cameraPosition - vWorldPos);
         float fresnel = pow(1.0 - max(dot(viewDir, n), 0.0), 3.0);
-        vec3 col = mix(uDeepColor, uShallowColor, 0.35 + fresnel * 0.45);
-        // Sun sparkle across ripples
-        vec3 halfVec = normalize(uSunDir + viewDir);
-        float spec = pow(max(dot(n, halfVec), 0.0), 96.0);
-        col += uSunColor * spec * 1.35;
-        // Subtle horizon mist fade
+        vec3 col = mix(uDeepColor, uShallowColor, 0.35 + fresnel * 0.42);
+        if (uReflectEnabled > 0.5) {
+          col = mix(col, uSkyColor, fresnel * 0.42);
+          vec3 halfVec = normalize(uSunDir + viewDir);
+          float spec = pow(max(dot(n, halfVec), 0.0), 96.0);
+          col += uSunColor * spec * 1.05;
+        }
         float dist = length(vWorldPos.xz - cameraPosition.xz);
         float fogF = smoothstep(220.0, 740.0, dist);
-        col = mix(col, vec3(0.86, 0.71, 0.53), fogF * 0.85);
+        col = mix(col, uFogColor, fogF * 0.88);
         gl_FragColor = vec4(col, 0.92);
       }
     `,
@@ -580,19 +618,21 @@ export function buildOpenWorld(textures: ProceduralTextureSet): WorldData {
   group.add(waterMesh);
   disposable.push(waterGeo, waterMat);
 
-  // 5. Rolling Island Terrain Mesh with Coastal Sand, Olive Grass, Golden Wheat & Rocky Ridges
+  // 5. Rolling Island Terrain Mesh with PUBG Erangel Green Grass, Sand, Soil & Rocky Ridges
   const terSize = 720;
   const terSegs = 160;
   const terGeo = new THREE.PlaneGeometry(terSize, terSize, terSegs, terSegs);
   terGeo.rotateX(-Math.PI / 2);
   const posAttr = terGeo.attributes.position as THREE.BufferAttribute;
   const colors = new Float32Array(posAttr.count * 3);
+  const vKind = new Float32Array(posAttr.count); // 0=sand, 1=grass, 2=wheat/soil, 3=rock
+  const vMix = new Float32Array(posAttr.count);
 
-  const cSand = new THREE.Color(0xc5a87a);
-  const cGrass = new THREE.Color(0x646c41);
-  const cWheat = new THREE.Color(0xa68e53);
-  const cDirt = new THREE.Color(0x9a7d56);
-  const cRock = new THREE.Color(0x7d7263);
+  const cSand = new THREE.Color(0xc2aa7d);
+  const cGrass = new THREE.Color(0x4d7335);
+  const cWheat = new THREE.Color(0x8f7958);
+  const cDirt = new THREE.Color(0x7d6546);
+  const cRock = new THREE.Color(0x6e6a61);
   const _col = new THREE.Color();
 
   for (let i = 0; i < posAttr.count; i++) {
@@ -602,20 +642,34 @@ export function buildOpenWorld(textures: ProceduralTextureSet): WorldData {
     posAttr.setY(i, y);
 
     if (y < WATER_LEVEL + 1.35) {
+      vKind[i] = 0;
+      vMix[i] = 1;
       _col.copy(cSand);
     } else {
       const n = 0.5 + 0.5 * Math.sin(x * 0.025 + 1.0) * Math.cos(z * 0.024 - 0.4);
-      _col.copy(cGrass).lerp(cWheat, smoothstep(0.42, 0.85, n) * (z < 60 ? 0.72 : 0.25));
+      const wheatBlend = smoothstep(0.45, 0.88, n) * (z < 60 ? 0.55 : 0.18);
+      vKind[i] = 1;
+      vMix[i] = wheatBlend;
+      _col.copy(cGrass).lerp(cWheat, wheatBlend);
       const rf = roadFlattenFactor(x, z);
-      if (rf < 0.7) _col.lerp(cDirt, (1 - rf / 0.7) * 0.5);
-      if (y > 8) _col.lerp(cRock, smoothstep(8, 25, y));
+      if (rf < 0.7) {
+        const dBlend = (1 - rf / 0.7) * 0.48;
+        _col.lerp(cDirt, dBlend);
+        vMix[i] = Math.min(1, vMix[i] + dBlend * 0.65);
+      }
+      if (y > 8) {
+        const rBlend = smoothstep(8, 25, y);
+        _col.lerp(cRock, rBlend);
+        if (rBlend > 0.55) vKind[i] = 3;
+      }
     }
 
     colors[i * 3] = _col.r;
     colors[i * 3 + 1] = _col.g;
     colors[i * 3 + 2] = _col.b;
   }
-  terGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  const terColorAttr = new THREE.BufferAttribute(colors, 3);
+  terGeo.setAttribute('color', terColorAttr);
   terGeo.computeVertexNormals();
 
   const terMat = new THREE.MeshStandardMaterial({
@@ -1252,6 +1306,69 @@ export function buildOpenWorld(textures: ProceduralTextureSet): WorldData {
     findNearestRoadPoint,
     updateWater: (timeSec: number) => {
       waterUniforms.uTime.value = timeSec;
+    },
+    applyEnvironmentStyle: (style: EnvironmentStyle) => {
+      const skyBase = new THREE.Color(style.skyColor);
+      const fogBase = new THREE.Color(style.fogColor);
+      if (style.timeOfDay === 'night') {
+        skyUniforms.topColor.value.set(0x071022);
+        skyUniforms.midColor.value.copy(skyBase).multiplyScalar(0.18).lerp(new THREE.Color(0x0d1b36), 0.65);
+        skyUniforms.horizonColor.value.copy(fogBase).multiplyScalar(0.22);
+        skyUniforms.sunColor.value.set(0x9abcf0);
+        skyUniforms.sunDir.value.set(-0.48, 0.45, -0.75).normalize();
+        skyUniforms.starStrength.value = 1.0;
+        waterUniforms.uFogColor.value.copy(fogBase).multiplyScalar(0.2);
+        waterUniforms.uSkyColor.value.set(0x10203a);
+        waterUniforms.uSunColor.value.set(0x88aee6);
+      } else if (style.timeOfDay === 'sunset') {
+        skyUniforms.topColor.value.copy(skyBase).multiplyScalar(0.55).lerp(new THREE.Color(0x284369), 0.5);
+        skyUniforms.midColor.value.set(0xc28a66);
+        skyUniforms.horizonColor.value.copy(fogBase).lerp(new THREE.Color(0xe6b67d), 0.55);
+        skyUniforms.sunColor.value.set(0xffe0a8);
+        skyUniforms.sunDir.value.set(0.72, 0.2, -0.66).normalize();
+        skyUniforms.starStrength.value = 0.0;
+        waterUniforms.uFogColor.value.copy(fogBase).lerp(new THREE.Color(0xe6b67d), 0.45);
+        waterUniforms.uSkyColor.value.set(0xc28a66);
+        waterUniforms.uSunColor.value.set(0xffd28a);
+      } else {
+        skyUniforms.topColor.value.copy(skyBase).multiplyScalar(0.78);
+        skyUniforms.midColor.value.copy(skyBase).lerp(new THREE.Color(0xffffff), 0.26);
+        skyUniforms.horizonColor.value.copy(fogBase);
+        skyUniforms.sunColor.value.set(0xfff6e0);
+        skyUniforms.sunDir.value.set(0.55, 0.62, -0.56).normalize();
+        skyUniforms.starStrength.value = 0.0;
+        waterUniforms.uFogColor.value.copy(fogBase);
+        waterUniforms.uSkyColor.value.copy(skyBase).lerp(new THREE.Color(0xcce2f5), 0.3);
+        waterUniforms.uSunColor.value.set(0xfff1d4);
+      }
+      waterUniforms.uReflectEnabled.value = style.waterReflections ? 1.0 : 0.0;
+
+      // Update terrain vertex colors smoothly (grass + terrain/soil/sand)
+      const gCol = new THREE.Color(style.grassColor);
+      const tCol = new THREE.Color(style.terrainColor);
+      const sCol = tCol.clone().lerp(new THREE.Color(0xd6c29d), 0.45);
+      const rCol = new THREE.Color(0x6e6a61);
+      const arr = terColorAttr.array as Float32Array;
+      for (let i = 0; i < posAttr.count; i++) {
+        const k = vKind[i];
+        const m = vMix[i];
+        if (k === 0) _col.copy(sCol);
+        else if (k === 3) _col.copy(tCol).lerp(rCol, 0.65);
+        else _col.copy(gCol).lerp(tCol, m);
+        arr[i * 3] = _col.r;
+        arr[i * 3 + 1] = _col.g;
+        arr[i * 3 + 2] = _col.b;
+      }
+      terColorAttr.needsUpdate = true;
+
+      // Re-tint asphalt road & building materials
+      const roadBase = new THREE.Color(style.roadColor);
+      asphaltMat.color.copy(roadBase).lerp(new THREE.Color(0xffffff), 0.45);
+      const bCol = new THREE.Color(style.buildingColor);
+      concreteMat.color.copy(bCol);
+      apartmentMat.color.copy(bCol).multiplyScalar(1.04);
+      brickMat.color.copy(bCol).lerp(new THREE.Color(0x8e6b54), 0.45);
+      warehouseMat.color.copy(bCol).multiplyScalar(0.95);
     },
     dispose: () => {
       for (const d of disposable) d.dispose();

@@ -4,8 +4,18 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import {
+  type AiMission,
+  CAMERA_MODE_LABELS,
+  type CameraMode,
+  type CameraSettings,
+  DEFAULT_CAMERA_SETTINGS,
+  DEFAULT_ENVIRONMENT_COLORS,
+  DEFAULT_GRAPHICS_SETTINGS,
+  DEFAULT_UPGRADES,
   type GameMode,
   type GameOverReason,
+  GRAPHICS_PRESETS,
+  type GraphicsSettings,
   type HudSnapshot,
   type HudToast,
   type InputState,
@@ -13,6 +23,7 @@ import {
   type SurfaceType,
   VEHICLE_MAP,
   type VehicleId,
+  type VehicleUpgrades,
 } from './types';
 import { createProceduralTextures, type ProceduralTextureSet } from './textures';
 import { buildOpenWorld, type RoadPath, type WorldData } from './world';
@@ -34,8 +45,25 @@ interface CustomVehicleEntry {
 }
 
 const BEST_SCORE_KEY = 'battle_drive_best_score_v1';
+const COINS_KEY = 'battle_drive_coins_v1';
+const UPGRADES_KEY = 'battle_drive_upgrades_v1';
+const GRAPHICS_KEY = 'battle_drive_graphics_v1';
+const CAMERA_KEY = 'battle_drive_camera_v1';
+const FIXED_PHYSICS_DT = 1 / 60;
+const GRAVITY = 9.81;
 const GAME_DURATION = 120; // seconds
 const RIVAL_COUNT = 7;
+
+interface CoinItem {
+  x: number;
+  y: number;
+  z: number;
+  bonus: boolean;
+  collected: boolean;
+  respawnTimer: number;
+  phase: number;
+  instIdx: number;
+}
 
 interface RivalVehicle {
   rig: VehicleRig;
@@ -120,6 +148,10 @@ export class BattleDriveEngine {
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
   private sunLight: THREE.DirectionalLight;
+  private hemiLight!: THREE.HemisphereLight;
+  private rimLight!: THREE.DirectionalLight;
+  private sunOffset = new THREE.Vector3(95, 118, -75);
+  private currentShadowSize = 2048;
   private headlightL: THREE.SpotLight | null = null;
   private headlightR: THREE.SpotLight | null = null;
   private headlightTarget = new THREE.Object3D();
@@ -140,7 +172,7 @@ export class BattleDriveEngine {
 
   // Player state
   private mode: GameMode = 'menu';
-  private selectedVehicle: VehicleId = 'uaz';
+  private selectedVehicle: VehicleId = 'buggy';
   private playerRig!: VehicleRig;
   private customVehicles: Partial<Record<VehicleId, CustomVehicleEntry>> = {};
   private playerX = 0;
@@ -148,13 +180,20 @@ export class BattleDriveEngine {
   private playerZ = 18;
   private playerYaw = 0; // 0 faces -Z
   private playerVx = 0;
+  private playerVy = 0;
   private playerVz = 0;
+  private playerGrounded = true;
+  private smoothSteer = 0;
   private playerSteerAngle = 0;
   private wheelSpinAngle = 0;
   private chassisPitch = 0;
   private chassisRoll = 0;
   private chassisBob = 0;
   private chassisBobVel = 0;
+  private lastAccel = 0;
+  private rolloverTimer = 0;
+  private rolloverWarned = false;
+  private physicsAccum = 0;
   private surface: SurfaceType = 'asphalt';
   private armor = 100;
   private armorMax = 100;
@@ -175,8 +214,26 @@ export class BattleDriveEngine {
   private distanceMeters = 0;
   private gameOverReason: GameOverReason = null;
 
-  // Effects
-  private cameraPreset: 0 | 1 = 0; // 0 = Chase, 1 = Close
+  // Rewards, coins, upgrades & AI missions
+  private coins = 0;
+  private runCoins = 0;
+  private coinStreak = 0;
+  private coinStreakTimer = 0;
+  private upgrades: VehicleUpgrades = { ...DEFAULT_UPGRADES };
+  private graphics: GraphicsSettings = { ...DEFAULT_GRAPHICS_SETTINGS };
+  private activeMission: AiMission | null = null;
+  private missionBaseDistance = 0;
+  private coinGroup: THREE.Group = new THREE.Group();
+  private coinMesh: THREE.InstancedMesh | null = null;
+  private megaCoinMesh: THREE.InstancedMesh | null = null;
+  private coinItems: CoinItem[] = [];
+  private coinDummy = new THREE.Object3D();
+
+  // Effects & Camera
+  private cameraPreset: CameraMode = 0; // 0 = 3rd Person, 1 = Close Rear, 2 = Wide Far, 3 = Hood
+  private cameraSettings: CameraSettings = { ...DEFAULT_CAMERA_SETTINGS };
+  private camYaw = Math.PI;
+  private camLagDist = 0;
   private camShake = 0;
   private slowMoTimer = 0;
   private timeScale = 1;
@@ -190,6 +247,9 @@ export class BattleDriveEngine {
   private impactCooldown = 0;
   private rpmRatio = 0;
   private hudEmitTimer = 0;
+  private fps = 60;
+  private fpsFrames = 0;
+  private fpsAccum = 0;
 
   // Entities
   private rivals: RivalVehicle[] = [];
@@ -258,6 +318,70 @@ export class BattleDriveEngine {
     try {
       const saved = localStorage.getItem(BEST_SCORE_KEY);
       if (saved) this.bestScore = parseInt(saved, 10) || 0;
+      const savedCoins = localStorage.getItem(COINS_KEY);
+      if (savedCoins) this.coins = Math.max(0, parseInt(savedCoins, 10) || 0);
+      const savedUpgrades = localStorage.getItem(UPGRADES_KEY);
+      if (savedUpgrades) {
+        this.upgrades = { ...DEFAULT_UPGRADES, ...(JSON.parse(savedUpgrades) as Partial<VehicleUpgrades>) };
+      }
+      const savedGraphics = localStorage.getItem(GRAPHICS_KEY);
+      if (savedGraphics) {
+        const parsed = JSON.parse(savedGraphics) as Partial<GraphicsSettings>;
+        const presetKey = parsed.preset && GRAPHICS_PRESETS[parsed.preset] ? parsed.preset : DEFAULT_GRAPHICS_SETTINGS.preset;
+        this.graphics = {
+          ...DEFAULT_GRAPHICS_SETTINGS,
+          ...GRAPHICS_PRESETS[presetKey],
+          ...parsed,
+          preset: presetKey,
+          timeOfDay:
+            parsed.timeOfDay === 'day' || parsed.timeOfDay === 'sunset' || parsed.timeOfDay === 'night'
+              ? parsed.timeOfDay
+              : DEFAULT_GRAPHICS_SETTINGS.timeOfDay,
+          shadowQuality:
+            parsed.shadowQuality === 'off' ||
+            parsed.shadowQuality === 'low' ||
+            parsed.shadowQuality === 'medium' ||
+            parsed.shadowQuality === 'high'
+              ? parsed.shadowQuality
+              : parsed.shadows === false
+                ? 'off'
+                : DEFAULT_GRAPHICS_SETTINGS.shadowQuality,
+          exposure:
+            typeof parsed.exposure === 'number' && Number.isFinite(parsed.exposure)
+              ? THREE.MathUtils.clamp(parsed.exposure, 0.55, 1.35)
+              : DEFAULT_GRAPHICS_SETTINGS.exposure,
+          fogDensity:
+            typeof parsed.fogDensity === 'number' && Number.isFinite(parsed.fogDensity)
+              ? THREE.MathUtils.clamp(parsed.fogDensity, 0, 1)
+              : DEFAULT_GRAPHICS_SETTINGS.fogDensity,
+          colors: {
+            ...DEFAULT_ENVIRONMENT_COLORS,
+            ...(parsed.colors ?? {}),
+          },
+        };
+      }
+      const savedCamera = localStorage.getItem(CAMERA_KEY);
+      if (savedCamera) {
+        const parsedCam = JSON.parse(savedCamera) as Partial<CameraSettings>;
+        this.cameraSettings = {
+          distance:
+            typeof parsedCam.distance === 'number' && Number.isFinite(parsedCam.distance)
+              ? THREE.MathUtils.clamp(parsedCam.distance, 5, 16)
+              : DEFAULT_CAMERA_SETTINGS.distance,
+          height:
+            typeof parsedCam.height === 'number' && Number.isFinite(parsedCam.height)
+              ? THREE.MathUtils.clamp(parsedCam.height, 2, 8)
+              : DEFAULT_CAMERA_SETTINGS.height,
+          angleDeg:
+            typeof parsedCam.angleDeg === 'number' && Number.isFinite(parsedCam.angleDeg)
+              ? THREE.MathUtils.clamp(parsedCam.angleDeg, -12, 24)
+              : DEFAULT_CAMERA_SETTINGS.angleDeg,
+          shakeEnabled:
+            typeof parsedCam.shakeEnabled === 'boolean'
+              ? parsedCam.shakeEnabled
+              : DEFAULT_CAMERA_SETTINGS.shakeEnabled,
+        };
+      }
     } catch {
       // ignore storage errors
     }
@@ -266,62 +390,65 @@ export class BattleDriveEngine {
     const width = Math.max(1, container.clientWidth);
     const height = Math.max(1, container.clientHeight);
     this.renderer = new THREE.WebGLRenderer({
-      antialias: !this.isSoftwareGl,
+      antialias: !this.isSoftwareGl && this.graphics.antialiasing,
       powerPreference: 'high-performance',
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.toneMappingExposure = this.graphics.exposure;
     this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(width, height);
-    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
+    this.renderer.shadowMap.enabled = !this.isSoftwareGl && this.graphics.shadows && this.graphics.shadowQuality !== 'off';
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     container.appendChild(this.renderer.domElement);
 
-    // 2. Scene, Golden-Hour Fog & Studio Environment Reflection
+    // 2. Scene, Rich Late-Afternoon Atmosphere & Studio Environment Reflection
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0xdfb888);
-    this.scene.fog = new THREE.FogExp2(0xdcb486, 0.00215);
+    this.scene.background = new THREE.Color(0x88a4bd);
+    this.scene.fog = new THREE.FogExp2(0x9cb0bd, 0.00215);
 
     const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.08).texture;
     pmrem.dispose();
 
     // 3. Camera
-    this.camera = new THREE.PerspectiveCamera(58, width / height, 0.35, 950);
+    this.camera = new THREE.PerspectiveCamera(58, width / height, 0.35, 1650);
     this.camera.position.set(5, 2.8, 7.5);
 
-    // 4. Golden-hour lighting rig (warm low sunset key + cool sky hemisphere fill + rim)
-    const hemi = new THREE.HemisphereLight(0x9bb8d6, 0x8f6b47, 0.92);
+    // 4. Dynamic daylight / sunset / night lighting rig (zero extra lights for high FPS)
+    const hemi = new THREE.HemisphereLight(0x9bc4ec, 0x3a3225, 0.8);
     this.scene.add(hemi);
+    this.hemiLight = hemi;
 
-    const sun = new THREE.DirectionalLight(0xffd296, 2.35);
-    sun.position.set(110, 48, -95);
+    const sun = new THREE.DirectionalLight(0xfff1d6, 2.0);
+    sun.position.set(95, 118, -75);
     sun.castShadow = !this.isSoftwareGl;
-    sun.shadow.mapSize.width = 2048;
-    sun.shadow.mapSize.height = 2048;
+    sun.shadow.mapSize.width = 1024;
+    sun.shadow.mapSize.height = 1024;
+    this.currentShadowSize = 1024;
     const sd = 75;
     sun.shadow.camera.left = -sd;
     sun.shadow.camera.right = sd;
     sun.shadow.camera.top = sd;
     sun.shadow.camera.bottom = -sd;
     sun.shadow.camera.near = 10;
-    sun.shadow.camera.far = 260;
+    sun.shadow.camera.far = 280;
     sun.shadow.bias = -0.0005;
     sun.shadow.normalBias = 0.04;
     this.scene.add(sun);
     this.scene.add(sun.target);
     this.sunLight = sun;
 
-    const rim = new THREE.DirectionalLight(0x88b4e6, 0.55);
+    const rim = new THREE.DirectionalLight(0x8ab4dc, 0.38);
     rim.position.set(-80, 36, 70);
     this.scene.add(rim);
+    this.rimLight = rim;
 
-    // Dynamic vehicle headlights (on GPU for crisp golden-hour asphalt pools)
+    // Dynamic vehicle headlights (balanced intensity so asphalt never washes out)
     if (!this.isSoftwareGl) {
       this.scene.add(this.headlightTarget);
-      const hlL = new THREE.SpotLight(0xfff0c8, 16, 46, Math.PI / 5.5, 0.55, 1.4);
-      const hlR = new THREE.SpotLight(0xfff0c8, 16, 46, Math.PI / 5.5, 0.55, 1.4);
+      const hlL = new THREE.SpotLight(0xffeac0, 9.5, 42, Math.PI / 5.5, 0.6, 1.6);
+      const hlR = new THREE.SpotLight(0xffeac0, 9.5, 42, Math.PI / 5.5, 0.6, 1.6);
       hlL.target = this.headlightTarget;
       hlR.target = this.headlightTarget;
       this.scene.add(hlL, hlR);
@@ -329,15 +456,15 @@ export class BattleDriveEngine {
       this.headlightR = hlR;
     }
 
-    // 5. Post-processing UnrealBloom (skips on software WebGL for smooth speed)
+    // 5. Post-processing UnrealBloom (high threshold so ONLY lights, flares & sparks glow — never ground/buildings!)
     if (!this.isSoftwareGl) {
       const composer = new EffectComposer(this.renderer);
       composer.addPass(new RenderPass(this.scene, this.camera));
       const bloomPass = new UnrealBloomPass(
         new THREE.Vector2(Math.floor(width / 2), Math.floor(height / 2)),
-        0.42, // subtle cinematic glow on headlights, taillights, beacons & sparks
-        0.5,
-        0.92,
+        0.18,
+        0.35,
+        1.45,
       );
       composer.addPass(bloomPass);
       this.composer = composer;
@@ -380,6 +507,13 @@ export class BattleDriveEngine {
 
     // Spawn AI Patrol / Rival Vehicles on highways & dirt trails
     this.spawnRivals();
+
+    // Spawn spinning gold coins & mega-coins along the road network
+    this.scene.add(this.coinGroup);
+    this.spawnWorldCoins();
+
+    // Apply saved graphics settings
+    this.applyGraphicsSettings(this.graphics, false);
 
     // Pre-compile shaders on GPU
     if (!this.isSoftwareGl) {
@@ -424,13 +558,246 @@ export class BattleDriveEngine {
     }
     const custom = this.customVehicles[id];
     this.playerRig = custom ? custom.loaded.rig : buildVehicleModel(id, this.textures);
+    const csMat = this.playerRig.contactShadow?.material as THREE.MeshBasicMaterial | undefined;
+    if (csMat && 'opacity' in csMat) {
+      csMat.opacity = this.graphics.ambientOcclusion ? 0.78 : 0.44;
+    }
     this.scene.add(this.playerRig.root);
-    this.armorMax = VEHICLE_MAP[id].physics.armorMax;
+    this.armorMax = this.getEffectiveArmorMax(id);
     this.armor = this.armorMax;
     if (this.mode === 'menu') {
       this.positionMenuView();
     }
     this.emitHud(true);
+  }
+
+  private getEffectiveArmorMax(id: VehicleId): number {
+    return Math.round(VEHICLE_MAP[id].physics.armorMax * (1 + this.upgrades.armor * 0.2));
+  }
+
+  public setUpgrades(upgrades: VehicleUpgrades): void {
+    this.upgrades = { ...upgrades };
+    try {
+      localStorage.setItem(UPGRADES_KEY, JSON.stringify(this.upgrades));
+    } catch {
+      // ignore
+    }
+    const nextMax = this.getEffectiveArmorMax(this.selectedVehicle);
+    if (nextMax > this.armorMax) {
+      this.armor += nextMax - this.armorMax;
+    }
+    this.armorMax = nextMax;
+    this.armor = Math.min(this.armor, this.armorMax);
+    this.emitHud(true);
+  }
+
+  public addCoins(amount: number): void {
+    const delta = Math.round(amount);
+    if (delta === 0) return;
+    this.coins = Math.max(0, this.coins + delta);
+    try {
+      localStorage.setItem(COINS_KEY, String(this.coins));
+    } catch {
+      // ignore
+    }
+    this.emitHud(true);
+  }
+
+  public setActiveMission(mission: AiMission | null): void {
+    this.activeMission = mission ? { ...mission } : null;
+    this.missionBaseDistance = this.distanceMeters / 1000;
+    this.emitHud(true);
+  }
+
+  private updateMissionProgress(kind: AiMission['goalType'], valueDelta: number): void {
+    const m = this.activeMission;
+    if (!m || m.completed) return;
+    if (m.goalType !== kind) return;
+    if (kind === 'distance') {
+      m.progress = Number(Math.max(0, this.distanceMeters / 1000 - this.missionBaseDistance).toFixed(2));
+    } else {
+      m.progress += valueDelta;
+    }
+    if (m.progress >= m.target) {
+      m.progress = m.target;
+      m.completed = true;
+      this.addCoins(m.rewardCoins);
+      this.score += m.rewardCoins * 2;
+      this.updateBestScore();
+      this.audio.playRewardClaim();
+      this.showToast(`MISSION DONE: +${m.rewardCoins} COINS`, m.title, 'purple');
+    }
+  }
+
+  public applyGraphicsSettings(settings: GraphicsSettings, persist = true): void {
+    const mergedColors = {
+      ...DEFAULT_ENVIRONMENT_COLORS,
+      ...(settings.colors ?? {}),
+    };
+    const effectiveShadowQuality =
+      !settings.shadows || settings.shadowQuality === 'off' ? 'off' : settings.shadowQuality;
+    this.graphics = {
+      ...settings,
+      shadows: effectiveShadowQuality !== 'off',
+      shadowQuality: effectiveShadowQuality,
+      exposure: THREE.MathUtils.clamp(settings.exposure, 0.55, 1.35),
+      fogDensity: THREE.MathUtils.clamp(settings.fogDensity, 0, 1),
+      colors: mergedColors,
+    };
+
+    if (persist) {
+      try {
+        localStorage.setItem(GRAPHICS_KEY, JSON.stringify(this.graphics));
+      } catch {
+        // ignore
+      }
+    }
+
+    const baseDpr = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2);
+    const effDpr = Math.max(0.55, baseDpr * THREE.MathUtils.clamp(this.graphics.resolutionScale, 0.55, 1.0));
+    this.renderer.setPixelRatio(effDpr);
+    const w = Math.max(1, this.container.clientWidth);
+    const h = Math.max(1, this.container.clientHeight);
+    this.renderer.setSize(w, h);
+    this.renderer.toneMappingExposure = this.graphics.exposure;
+
+    // Soft shadows with dynamic map size (reallocate only when changed)
+    const allowShadows = !this.isSoftwareGl && this.graphics.shadows && this.graphics.shadowQuality !== 'off';
+    this.renderer.shadowMap.enabled = allowShadows;
+    this.sunLight.castShadow = allowShadows;
+    if (allowShadows) {
+      const targetSize =
+        this.graphics.shadowQuality === 'high'
+          ? 2048
+          : this.graphics.shadowQuality === 'low'
+            ? 512
+            : 1024;
+      if (targetSize !== this.currentShadowSize) {
+        this.currentShadowSize = targetSize;
+        this.sunLight.shadow.mapSize.set(targetSize, targetSize);
+        if (this.sunLight.shadow.map) {
+          this.sunLight.shadow.map.dispose();
+          this.sunLight.shadow.map = null;
+        }
+        this.renderer.shadowMap.needsUpdate = true;
+      }
+    }
+
+    // Time of day lighting, atmosphere & headlights
+    const skyBase = new THREE.Color(mergedColors.sky);
+    const fogBase = new THREE.Color(mergedColors.fog);
+    const ao = this.graphics.ambientOcclusion;
+    let bgColor: THREE.Color;
+    let fogColor: THREE.Color;
+    let headlightIntensity = 3.5;
+
+    if (this.graphics.timeOfDay === 'night') {
+      this.sunOffset.set(-65, 92, 65);
+      this.sunLight.color.setHex(0x9eb8ea);
+      this.sunLight.intensity = 0.72;
+      this.hemiLight.color.setHex(0x2a3b5c);
+      this.hemiLight.groundColor.setHex(ao ? 0x0c1118 : 0x1a2230);
+      this.hemiLight.intensity = ao ? 0.42 : 0.48;
+      this.rimLight.color.setHex(0x4d6b9c);
+      this.rimLight.intensity = 0.28;
+      bgColor = skyBase.clone().multiplyScalar(0.14).lerp(new THREE.Color('#0c1526'), 0.6);
+      fogColor = fogBase.clone().multiplyScalar(0.18).lerp(new THREE.Color('#0f1a2c'), 0.55);
+      headlightIntensity = 22;
+    } else if (this.graphics.timeOfDay === 'sunset') {
+      this.sunOffset.set(125, 38, -95);
+      this.sunLight.color.setHex(0xffb46a);
+      this.sunLight.intensity = 1.85;
+      this.hemiLight.color.setHex(0x8aa2c9);
+      this.hemiLight.groundColor.setHex(ao ? 0x2c1f16 : 0x523b2a);
+      this.hemiLight.intensity = ao ? 0.56 : 0.64;
+      this.rimLight.color.setHex(0xe08d6c);
+      this.rimLight.intensity = 0.36;
+      bgColor = skyBase.clone().multiply(new THREE.Color('#c88a68')).lerp(new THREE.Color('#d98c58'), 0.35);
+      fogColor = fogBase.clone().lerp(new THREE.Color('#d89c72'), 0.42);
+      headlightIntensity = 11;
+    } else {
+      this.sunOffset.set(95, 118, -75);
+      this.sunLight.color.setHex(0xfff1d6);
+      this.sunLight.intensity = 2.0;
+      this.hemiLight.color.setHex(0x9bc4ec);
+      this.hemiLight.groundColor.setHex(ao ? 0x342c20 : 0x615540);
+      this.hemiLight.intensity = ao ? 0.78 : 0.88;
+      this.rimLight.color.setHex(0x8ab4dc);
+      this.rimLight.intensity = 0.38;
+      bgColor = skyBase.clone().lerp(fogBase, 0.26);
+      fogColor = fogBase.clone();
+      headlightIntensity = 3.5;
+    }
+
+    this.scene.background = bgColor;
+    if (this.scene.fog instanceof THREE.FogExp2) {
+      this.scene.fog.color.copy(fogColor);
+    }
+    this.sunLight.position.set(
+      this.playerX + this.sunOffset.x,
+      this.sunOffset.y,
+      this.playerZ + this.sunOffset.z,
+    );
+
+    if (this.headlightL && this.headlightR) {
+      this.headlightL.intensity = headlightIntensity;
+      this.headlightR.intensity = headlightIntensity;
+    }
+
+    // Lightweight contact-shadow ambient occlusion
+    if (this.playerRig?.contactShadow) {
+      const csMat = this.playerRig.contactShadow.material as THREE.MeshBasicMaterial | undefined;
+      if (csMat && 'opacity' in csMat) {
+        csMat.opacity = ao ? 0.78 : 0.44;
+      }
+    }
+
+    if (this.bloomPass) {
+      this.bloomPass.enabled = !this.isSoftwareGl && this.graphics.bloom;
+    }
+    if (this.composer) {
+      this.composer.setPixelRatio(effDpr);
+      this.composer.setSize(w, h);
+    }
+
+    const isBigMap = Boolean(this.customWorld);
+    let baseFog: number;
+    if (this.graphics.drawDistance === 'near') {
+      this.camera.far = isBigMap ? 980 : 720;
+      baseFog = isBigMap ? 0.00145 : 0.00285;
+    } else if (this.graphics.drawDistance === 'far') {
+      this.camera.far = isBigMap ? 2800 : 1650;
+      baseFog = isBigMap ? 0.00058 : 0.00155;
+    } else {
+      this.camera.far = isBigMap ? 1950 : 1200;
+      baseFog = isBigMap ? 0.00088 : 0.0021;
+    }
+    if (this.scene.fog instanceof THREE.FogExp2) {
+      // fogDensity 0.0 => almost clear air; 0.42 => balanced natural horizon; 1.0 => heavy haze
+      const mult = this.graphics.fogDensity * 2.2;
+      this.scene.fog.density = Math.max(0.00004, baseFog * mult);
+    }
+    this.camera.updateProjectionMatrix();
+
+    // Update sky, water reflections, terrain, roads & buildings in active world
+    this.world.applyEnvironmentStyle?.({
+      grassColor: mergedColors.grass,
+      terrainColor: mergedColors.terrain,
+      roadColor: mergedColors.road,
+      skyColor: mergedColors.sky,
+      fogColor: mergedColors.fog,
+      buildingColor: mergedColors.building,
+      timeOfDay: this.graphics.timeOfDay,
+      waterReflections: this.graphics.waterReflections,
+      ambientOcclusion: this.graphics.ambientOcclusion,
+      drawDistance: this.graphics.drawDistance,
+    });
+
+    this.emitHud(true);
+  }
+
+  public getGraphicsSettings(): GraphicsSettings {
+    return { ...this.graphics, colors: { ...this.graphics.colors } };
   }
 
   public async importVehicleGlb(
@@ -508,7 +875,9 @@ export class BattleDriveEngine {
     this.customWorld = nextWorld;
     this.world = nextWorld;
     this.scene.add(this.world.group);
+    this.applyGraphicsSettings(this.graphics, false);
     this.respawnRivalsForCurrentWorld();
+    this.spawnWorldCoins();
     if (this.mode === 'menu') {
       this.positionMenuView();
     } else {
@@ -533,7 +902,9 @@ export class BattleDriveEngine {
     if (this.world.group.parent !== this.scene) {
       this.scene.add(this.world.group);
     }
+    this.applyGraphicsSettings(this.graphics, false);
     this.respawnRivalsForCurrentWorld();
+    this.spawnWorldCoins();
     if (this.mode === 'menu') {
       this.positionMenuView();
     }
@@ -551,6 +922,227 @@ export class BattleDriveEngine {
     }
     this.rivals = [];
     this.spawnRivals();
+  }
+
+  private clearWorldCoins(): void {
+    if (this.coinMesh) {
+      this.coinGroup.remove(this.coinMesh);
+      this.coinMesh.geometry.dispose();
+      (this.coinMesh.material as THREE.Material).dispose();
+      this.coinMesh = null;
+    }
+    if (this.megaCoinMesh) {
+      this.coinGroup.remove(this.megaCoinMesh);
+      this.megaCoinMesh.geometry.dispose();
+      (this.megaCoinMesh.material as THREE.Material).dispose();
+      this.megaCoinMesh = null;
+    }
+    this.coinItems = [];
+  }
+
+  private spawnWorldCoins(): void {
+    this.clearWorldCoins();
+    const regular: CoinItem[] = [];
+    const bonuses: CoinItem[] = [];
+    const seenKeys = new Set<string>();
+
+    const tryAdd = (x: number, z: number, bonus: boolean) => {
+      if (regular.length + bonuses.length >= 260) return;
+      const key = `${Math.round(x / 12)}_${Math.round(z / 12)}`;
+      if (seenKeys.has(key)) return;
+      seenKeys.add(key);
+      const y = this.world.groundHeightAt(x, z) + (bonus ? 1.55 : 1.15);
+      const item: CoinItem = {
+        x,
+        y,
+        z,
+        bonus,
+        collected: false,
+        respawnTimer: 0,
+        phase: (x * 0.05 + z * 0.07) % (Math.PI * 2),
+        instIdx: bonus ? bonuses.length : regular.length,
+      };
+      if (bonus) bonuses.push(item);
+      else regular.push(item);
+    };
+
+    // Place enticing coin ribbons down the 5 km central highway & road network
+    this.world.roads.forEach((road, rIdx) => {
+      const stepDist = road.id === 'highway-5km' ? 36 : rIdx < 5 ? 65 : 95;
+      const pts = road.points;
+      let acc = 0;
+      let coinCount = 0;
+      for (let i = 0; i < pts.length - 1; i++) {
+        const a = pts[i];
+        const b = pts[i + 1];
+        const segLen = Math.hypot(b.x - a.x, b.z - a.z);
+        if (segLen < 1) continue;
+        const ux = (b.x - a.x) / segLen;
+        const uz = (b.z - a.z) / segLen;
+        let d = stepDist - acc;
+        while (d < segLen) {
+          const laneShift = road.id === 'highway-5km' ? Math.sin(coinCount * 0.35) * 4.2 : 0;
+          const cx = a.x + ux * d - uz * laneShift;
+          const cz = a.z + uz * d + ux * laneShift;
+          // Skip right on top of garage spawn spot
+          if (Math.hypot(cx, cz) > 18) {
+            coinCount++;
+            tryAdd(cx, cz, coinCount % 7 === 0);
+          }
+          d += stepDist;
+        }
+        acc = segLen - (d - stepDist);
+      }
+    });
+
+    this.coinItems = [...regular, ...bonuses];
+
+    if (regular.length > 0) {
+      const geo = new THREE.CylinderGeometry(0.92, 0.92, 0.22, 14);
+      geo.rotateZ(Math.PI / 2);
+      const mat = new THREE.MeshStandardMaterial({
+        color: 0xffcf3b,
+        emissive: 0xd98a12,
+        emissiveIntensity: 0.72,
+        metalness: 0.88,
+        roughness: 0.22,
+      });
+      this.coinMesh = new THREE.InstancedMesh(geo, mat, regular.length);
+      this.coinMesh.frustumCulled = false;
+      this.coinGroup.add(this.coinMesh);
+    }
+
+    if (bonuses.length > 0) {
+      const geo = new THREE.OctahedronGeometry(1.18, 0);
+      const mat = new THREE.MeshStandardMaterial({
+        color: 0x52f2c8,
+        emissive: 0x0ec29d,
+        emissiveIntensity: 0.95,
+        metalness: 0.75,
+        roughness: 0.16,
+      });
+      this.megaCoinMesh = new THREE.InstancedMesh(geo, mat, bonuses.length);
+      this.megaCoinMesh.frustumCulled = false;
+      this.coinGroup.add(this.megaCoinMesh);
+    }
+
+    this.syncCoinMatrices(0);
+  }
+
+  private syncCoinMatrices(timeSec: number): void {
+    const dummy = this.coinDummy;
+    for (let i = 0; i < this.coinItems.length; i++) {
+      const c = this.coinItems[i];
+      const mesh = c.bonus ? this.megaCoinMesh : this.coinMesh;
+      if (!mesh) continue;
+      if (c.collected) {
+        dummy.position.set(0, -999, 0);
+        dummy.scale.setScalar(0.001);
+      } else {
+        const bob = Math.sin(timeSec * 3.0 + c.phase) * 0.28;
+        dummy.position.set(c.x, c.y + bob, c.z);
+        dummy.rotation.set(0, timeSec * (c.bonus ? 2.4 : 2.8) + c.phase, c.bonus ? Math.sin(timeSec * 2 + c.phase) * 0.25 : 0);
+        dummy.scale.setScalar(1);
+      }
+      dummy.updateMatrix();
+      mesh.setMatrixAt(c.instIdx, dummy.matrix);
+    }
+    if (this.coinMesh) this.coinMesh.instanceMatrix.needsUpdate = true;
+    if (this.megaCoinMesh) this.megaCoinMesh.instanceMatrix.needsUpdate = true;
+  }
+
+  private updateCoins(rawDt: number, nowSec: number): void {
+    if (this.coinStreakTimer > 0) {
+      this.coinStreakTimer -= rawDt;
+      if (this.coinStreakTimer <= 0) this.coinStreak = 0;
+    }
+
+    const magnetRadius = 5.4 + this.upgrades.magnet * 4.0;
+    const pickupRadius = 3.2;
+
+    for (let i = 0; i < this.coinItems.length; i++) {
+      const c = this.coinItems[i];
+      if (c.collected) {
+        c.respawnTimer -= rawDt;
+        if (c.respawnTimer <= 0) {
+          c.collected = false;
+        }
+        continue;
+      }
+
+      if (this.mode !== 'playing') continue;
+      const dx = this.playerX - c.x;
+      const dz = this.playerZ - c.z;
+      const dSq = dx * dx + dz * dz;
+      if (dSq <= pickupRadius * pickupRadius) {
+        c.collected = true;
+        c.respawnTimer = c.bonus ? 42 : 28;
+        this.coinStreak = Math.min(12, this.coinStreak + 1);
+        this.coinStreakTimer = 3.8;
+        const streakBonus = Math.min(20, (this.coinStreak - 1) * 2);
+        const value = (c.bonus ? 30 : 10) + streakBonus;
+        this.runCoins += value;
+        this.addCoins(value);
+        this.score += value * 3;
+        this.updateBestScore();
+        this.updateMissionProgress('coins', 1);
+        this.audio.playCoinPickup(this.coinStreak, c.bonus);
+        if (this.graphics.particles !== 'low') {
+          this.particles.spawnSparkBurst(
+            c.x,
+            c.y + 0.3,
+            c.z,
+            c.bonus ? 18 : 10,
+            c.bonus ? 1.0 : 0.72,
+            c.bonus ? 0x52f2c8 : 0xffd24a,
+          );
+        }
+        if (c.bonus) {
+          this.timeLeft = Math.min(GAME_DURATION + 30, this.timeLeft + 2);
+          this.showToast(`MEGA COIN +${value}`, '+2s Bonus Time', 'blue');
+        }
+      } else if (dSq < magnetRadius * magnetRadius) {
+        // Gentle magnetic visual pull only when collecting nearby
+        const dist = Math.sqrt(dSq);
+        const pull = (1 - dist / magnetRadius) * 28 * rawDt;
+        const nx = dx / Math.max(0.01, dist);
+        const nz = dz / Math.max(0.01, dist);
+        if (dist - pull <= pickupRadius) {
+          c.collected = true;
+          c.respawnTimer = c.bonus ? 42 : 28;
+          this.coinStreak = Math.min(12, this.coinStreak + 1);
+          this.coinStreakTimer = 3.8;
+          const streakBonus = Math.min(20, (this.coinStreak - 1) * 2);
+          const value = (c.bonus ? 30 : 10) + streakBonus;
+          this.runCoins += value;
+          this.addCoins(value);
+          this.score += value * 3;
+          this.updateBestScore();
+          this.updateMissionProgress('coins', 1);
+          this.audio.playCoinPickup(this.coinStreak, c.bonus);
+          if (this.graphics.particles !== 'low') {
+            this.particles.spawnSparkBurst(
+              this.playerX,
+              this.playerY + 1.1,
+              this.playerZ,
+              c.bonus ? 16 : 8,
+              0.7,
+              c.bonus ? 0x52f2c8 : 0xffd24a,
+            );
+          }
+          if (c.bonus) {
+            this.timeLeft = Math.min(GAME_DURATION + 30, this.timeLeft + 2);
+            this.showToast(`MEGA COIN +${value}`, '+2s Bonus Time', 'blue');
+          }
+        } else {
+          // Visual pull offset uses player pos? Keep original world pos on respawn via simple check
+          void nx;
+          void nz;
+        }
+      }
+    }
+
+    this.syncCoinMatrices(nowSec);
   }
 
   public clearCustomVehicle(id: VehicleId): void {
@@ -595,8 +1187,15 @@ export class BattleDriveEngine {
     this.turntablePad.visible = false;
     this.gameOverReason = null;
     this.score = 0;
+    this.runCoins = 0;
+    this.coinStreak = 0;
+    this.coinStreakTimer = 0;
+    this.missionBaseDistance = 0;
+    if (this.activeMission && !this.activeMission.completed) {
+      this.activeMission.progress = 0;
+    }
     this.timeLeft = GAME_DURATION;
-    this.armorMax = VEHICLE_MAP[this.selectedVehicle].physics.armorMax;
+    this.armorMax = this.getEffectiveArmorMax(this.selectedVehicle);
     this.armor = this.armorMax;
     this.isDrifting = false;
     this.driftTime = 0;
@@ -615,23 +1214,37 @@ export class BattleDriveEngine {
     this.toast = null;
     this.toastTimer = 0;
     this.particles.clearSkids();
+    for (const c of this.coinItems) {
+      c.collected = false;
+      c.respawnTimer = 0;
+    }
 
-    // Spawn on wide central 4-lane highway (or center origin on custom .glb map)
+    // Spawn straight on the clean 4-lane highway (5 km center straight on expanded map)
     this.playerX = this.customWorld ? 0 : -3.4;
-    this.playerZ = this.customWorld ? 0 : -28;
+    this.playerZ = this.customWorld ? -120 : -28;
     this.playerY = this.world.groundHeightAt(this.playerX, this.playerZ) + 0.08;
-    this.playerYaw = Math.PI; // facing +Z (south toward Port Harbor & bridges)
+    this.playerYaw = Math.PI; // facing +Z straight down the 5 km highway!
     this.playerVx = 0;
+    this.playerVy = 0;
     this.playerVz = 0;
+    this.playerGrounded = true;
+    this.smoothSteer = 0;
     this.playerSteerAngle = 0;
     this.chassisPitch = 0;
     this.chassisRoll = 0;
     this.chassisBob = 0;
     this.chassisBobVel = 0;
+    this.lastAccel = 0;
+    this.rolloverTimer = 0;
+    this.rolloverWarned = false;
+    this.physicsAccum = 0;
+    this.camYaw = this.playerYaw;
+    this.camLagDist = 0;
     _smoothNormal.set(0, 1, 0);
 
-    // Snap camera behind player looking toward the shimmering ocean channel & bridges
-    this.camera.position.set(this.playerX, this.playerY + 4.4, this.playerZ - 11.8);
+    // Snap camera behind player looking straight down the highway
+    const initDist = Math.max(5.5, this.cameraSettings.distance);
+    this.camera.position.set(this.playerX, this.playerY + this.cameraSettings.height, this.playerZ - initDist);
     this.camera.lookAt(this.playerX, this.playerY + 1.4, this.playerZ + 18);
 
     // Schedule first air-drop quickly so player sees the plane & red flare right away!
@@ -678,10 +1291,20 @@ export class BattleDriveEngine {
     this.playerY = this.world.groundHeightAt(nearest.x, nearest.z) + 0.25;
     this.playerYaw = nearest.yaw;
     this.playerVx = 0;
+    this.playerVy = 0;
     this.playerVz = 0;
+    this.playerGrounded = true;
+    this.smoothSteer = 0;
     this.chassisPitch = 0;
     this.chassisRoll = 0;
     this.chassisBob = 0;
+    this.chassisBobVel = 0;
+    this.lastAccel = 0;
+    this.rolloverTimer = 0;
+    this.rolloverWarned = false;
+    this.physicsAccum = 0;
+    this.camYaw = this.playerYaw;
+    this.camLagDist = 0;
     this.isDrifting = false;
     this.driftPoints = 0;
     this.driftMultiplier = 1;
@@ -690,9 +1313,46 @@ export class BattleDriveEngine {
   }
 
   public toggleCamera(): void {
-    this.cameraPreset = this.cameraPreset === 0 ? 1 : 0;
+    this.cameraPreset = ((this.cameraPreset + 1) % 4) as CameraMode;
     this.audio.unlock();
     this.audio.playClick();
+    this.showToast(`CAMERA: ${CAMERA_MODE_LABELS[this.cameraPreset].toUpperCase()}`, 'Press C to cycle · V to center', 'blue');
+    this.emitHud(true);
+  }
+
+  public setCameraMode(mode: CameraMode): void {
+    this.cameraPreset = mode;
+    this.audio.unlock();
+    this.audio.playClick();
+    this.emitHud(true);
+  }
+
+  public applyCameraSettings(settings: CameraSettings, persist = true): void {
+    this.cameraSettings = {
+      distance: THREE.MathUtils.clamp(settings.distance, 5, 16),
+      height: THREE.MathUtils.clamp(settings.height, 2, 8),
+      angleDeg: THREE.MathUtils.clamp(settings.angleDeg, -12, 24),
+      shakeEnabled: Boolean(settings.shakeEnabled),
+    };
+    if (persist) {
+      try {
+        localStorage.setItem(CAMERA_KEY, JSON.stringify(this.cameraSettings));
+      } catch {
+        // ignore storage errors
+      }
+    }
+  }
+
+  public getCameraSettings(): CameraSettings {
+    return { ...this.cameraSettings };
+  }
+
+  public resetCamera(): void {
+    this.camYaw = this.playerYaw;
+    this.camLagDist = 0;
+    this.cameraPreset = 0;
+    this.applyCameraSettings(DEFAULT_CAMERA_SETTINGS, true);
+    this.showToast('CAMERA RESET', 'Default PUBG chase view', 'blue');
     this.emitHud(true);
   }
 
@@ -724,8 +1384,8 @@ export class BattleDriveEngine {
   }
 
   private spawnRivals(): void {
-    const colors = [0x8b3a3a, 0x3b6073, 0x736345, 0x464a52, 0xb88f3d, 0x5c426b, 0x4c6148];
-    const types: VehicleId[] = ['dacia', 'uaz', 'buggy', 'mirado'];
+    const colors = [0x6b2f2f, 0x2c4b5c, 0x574c35, 0x343840, 0x876a2d, 0x453252, 0x384a36];
+    const types: VehicleId[] = ['buggy'];
     const roadChoices = this.world.roads;
 
     for (let i = 0; i < RIVAL_COUNT; i++) {
@@ -873,6 +1533,7 @@ export class BattleDriveEngine {
     if (code === 'Space') this.keys.handbrake = true;
     if (code === 'KeyR' && !e.repeat) this.resetVehicle();
     if (code === 'KeyC' && !e.repeat) this.toggleCamera();
+    if (code === 'KeyV' && !e.repeat && this.mode === 'playing') this.resetCamera();
     if (code === 'KeyM' && !e.repeat) this.toggleMute();
     if ((code === 'Escape' || code === 'KeyP') && !e.repeat && (this.mode === 'playing' || this.mode === 'paused')) {
       this.togglePause();
@@ -946,8 +1607,19 @@ export class BattleDriveEngine {
       this.hitFlash = Math.max(0, this.hitFlash - rawDt * 2.4);
     }
 
-    // Animate golden-hour ocean ripples continuously
+    // Lightweight rolling FPS tracker
+    this.fpsFrames += 1;
+    this.fpsAccum += rawDt;
+    if (this.fpsAccum >= 0.45) {
+      this.fps = Math.min(240, Math.round(this.fpsFrames / this.fpsAccum));
+      this.fpsFrames = 0;
+      this.fpsAccum = 0;
+    }
+
+    // Animate golden-hour ocean ripples, spinning coins & stream nearby 5x5 hero town districts
     this.world.updateWater(now * 0.001);
+    this.world.updateNearPlayer?.(this.playerX, this.playerZ);
+    this.updateCoins(rawDt, now * 0.001);
 
     if (this.mode === 'menu') {
       this.updateMenuPreview(rawDt);
@@ -968,7 +1640,11 @@ export class BattleDriveEngine {
     }
 
     // Keep shadow frustum centered around active vehicle for crisp shadows everywhere
-    this.sunLight.position.set(this.playerX + 100, 52, this.playerZ - 92);
+    this.sunLight.position.set(
+      this.playerX + this.sunOffset.x,
+      this.sunOffset.y,
+      this.playerZ + this.sunOffset.z,
+    );
     this.sunLight.target.position.set(this.playerX, 0, this.playerZ);
     this.sunLight.target.updateMatrixWorld();
 
@@ -1060,197 +1736,31 @@ export class BattleDriveEngine {
       this.touch.brakeAxis,
     );
     const keySteer = (this.keys.left || this.touch.left ? 1 : 0) - (this.keys.right || this.touch.right ? 1 : 0);
-    const steerInput = THREE.MathUtils.clamp(keySteer !== 0 ? keySteer : this.touch.steerAxis, -1, 1);
+    const targetSteer = THREE.MathUtils.clamp(keySteer !== 0 ? keySteer : this.touch.steerAxis, -1, 1);
     const handbrake = this.keys.handbrake || this.touch.handbrake;
 
-    // Surface classification under vehicle
-    this.surface = this.world.getSurfaceAt(this.playerX, this.playerZ);
-    const isOffroad = this.surface === 'dirt' || this.surface === 'grass';
-
-    // Basis vectors (forward is -sin(yaw), -cos(yaw); right is cos(yaw), -sin(yaw))
-    const fwdX = -Math.sin(this.playerYaw);
-    const fwdZ = -Math.cos(this.playerYaw);
-    const rightX = Math.cos(this.playerYaw);
-    const rightZ = -Math.sin(this.playerYaw);
-
-    let forwardSpeed = this.playerVx * fwdX + this.playerVz * fwdZ;
-    let lateralSpeed = this.playerVx * rightX + this.playerVz * rightZ;
-    const speedMag = Math.hypot(this.playerVx, this.playerVz);
-
-    // Top speed scaled by terrain surface
-    const surfaceSpeedMult = this.surface === 'asphalt' ? 1.0 : this.surface === 'shoulder' ? 0.96 : p.offroadSpeedMult;
-    const effectiveMaxSpeed = p.maxSpeed * surfaceSpeedMult;
-
-    // Longitudinal acceleration & braking / reverse
-    let accel = 0;
-    if (throttle > 0.01) {
-      const ratio = Math.max(0, forwardSpeed / effectiveMaxSpeed);
-      const torqueCurve = Math.max(0.28, 1 - ratio * ratio * 0.72);
-      accel += p.accelForce * throttle * torqueCurve;
+    // Fixed physics timestep accumulator (frame-rate independent up to 4 substeps per frame)
+    this.physicsAccum = Math.min(this.physicsAccum + dt, FIXED_PHYSICS_DT * 4);
+    let subSteps = 0;
+    while (this.physicsAccum >= FIXED_PHYSICS_DT && subSteps < 4) {
+      this.stepVehiclePhysics(FIXED_PHYSICS_DT, p, throttle, brake, targetSteer, handbrake);
+      this.physicsAccum -= FIXED_PHYSICS_DT;
+      subSteps++;
     }
-    if (brake > 0.01) {
-      if (forwardSpeed > 1.5) {
-        accel -= p.brakeForce * brake;
-      } else if (forwardSpeed > -p.reverseMaxSpeed) {
-        accel -= p.accelForce * 0.72 * brake;
-      }
-    }
-    if (handbrake && Math.abs(forwardSpeed) > 1.5) {
-      // Handbrake scrubs forward speed lightly so drifts stay fast & fun
-      accel -= Math.sign(forwardSpeed) * 5.2;
+    if (subSteps === 0) {
+      // Keep tiny frames responsive on high-refresh monitors without double-integrating
+      this.stepVehiclePhysics(dt, p, throttle, brake, targetSteer, handbrake);
     }
 
-    // Rolling resistance & aerodynamic drag
-    const surfaceRollDrag = this.surface === 'grass' ? 0.65 : this.surface === 'dirt' ? 0.35 : 0.12;
-    forwardSpeed += accel * dt;
-    forwardSpeed *= Math.exp(-(surfaceRollDrag + Math.abs(forwardSpeed) * p.drag) * dt);
-    if (Math.abs(forwardSpeed) < 0.08 && throttle < 0.01 && brake < 0.01) forwardSpeed = 0;
-    forwardSpeed = THREE.MathUtils.clamp(forwardSpeed, -p.reverseMaxSpeed, effectiveMaxSpeed * 1.15);
-
-    // Steering & arcade-weighty drift yaw
-    const speedFactor = THREE.MathUtils.clamp(Math.abs(forwardSpeed) / 7.5, 0, 1);
-    const highSpeedTrim = 1 - Math.min(0.32, (Math.abs(forwardSpeed) / 56) * 0.32);
-    const dirSign = forwardSpeed >= -0.4 ? 1 : -1;
-    let yawRate = steerInput * p.turnRate * speedFactor * highSpeedTrim * dirSign;
-
-    // Power-slide yaw kick when holding Spacebar OR swinging muscle car hard on dirt
-    const autoDirtSlide = isOffroad && p.gripDirt < 5.0 && Math.abs(steerInput) > 0.65 && speedMag > 14;
-    const sliding = (handbrake || autoDirtSlide) && speedMag > 6.5;
-    if (sliding && Math.abs(steerInput) > 0.08) {
-      yawRate *= p.driftYawBoost;
-    }
-    this.playerYaw += yawRate * dt;
-
-    // Recompute basis after yaw update
+    // Recompute basis after physics integration for visuals, audio & camera
     const nFwdX = -Math.sin(this.playerYaw);
     const nFwdZ = -Math.cos(this.playerYaw);
     const nRightX = Math.cos(this.playerYaw);
     const nRightZ = -Math.sin(this.playerYaw);
-
-    // Lateral grip / slip model
-    let baseGrip = p.gripAsphalt;
-    if (this.surface === 'shoulder') baseGrip = (p.gripAsphalt + p.gripDirt) * 0.5;
-    else if (this.surface === 'dirt') baseGrip = p.gripDirt;
-    else if (this.surface === 'grass') baseGrip = p.gripGrass;
-
-    const lateralGrip = sliding ? baseGrip * p.driftGripMult : baseGrip;
-    lateralSpeed *= Math.exp(-lateralGrip * dt);
-
-    // Subtle outward tail whip during power-slide initiation
-    if (handbrake && Math.abs(steerInput) > 0.15 && forwardSpeed > 8) {
-      lateralSpeed += steerInput * 5.2 * dt;
-    }
-
-    // Reconstruct world velocity
-    this.playerVx = nFwdX * forwardSpeed + nRightX * lateralSpeed;
-    this.playerVz = nFwdZ * forwardSpeed + nRightZ * lateralSpeed;
-
-    // Integrate position
-    const moveX = this.playerVx * dt;
-    const moveZ = this.playerVz * dt;
-    this.playerX += moveX;
-    this.playerZ += moveZ;
-    this.distanceMeters += Math.hypot(moveX, moveZ);
-
-    // Natural island boundary + shallow water shoreline pushback (bridges stay fully drivable!)
-    const maxCoord = this.world.playableHalfSize;
-    if (Math.abs(this.playerX) > maxCoord) {
-      this.playerX = Math.sign(this.playerX) * maxCoord;
-      this.playerVx *= -0.4;
-    }
-    if (Math.abs(this.playerZ) > maxCoord) {
-      this.playerZ = Math.sign(this.playerZ) * maxCoord;
-      this.playerVz *= -0.4;
-    }
-    if (this.world.isDeepWater(this.playerX, this.playerZ)) {
-      // Push gently back toward shore with sea spray splash
-      this.playerX -= moveX * 1.45;
-      this.playerZ -= moveZ * 1.45;
-      this.playerVx *= -0.35;
-      this.playerVz *= -0.35;
-      this.particles.spawnDust(this.playerX, this.world.waterLevel + 0.5, this.playerZ, 0, 3.2, 0, 0xd8eef5, 1.0, 3.6, 0.72, 1.05);
-    }
-
-    // World static obstacle collision (buildings, towers, rocks, trees, barriers)
-    const playerRadius = p.collisionRadius;
-    for (let i = 0; i < this.world.colliders.length; i++) {
-      const c = this.world.colliders[i];
-      const dx = this.playerX - c.x;
-      const dz = this.playerZ - c.z;
-      const minD = playerRadius + c.radius;
-      const dSq = dx * dx + dz * dz;
-      if (dSq < minD * minD && dSq > 1e-5) {
-        const d = Math.sqrt(dSq);
-        const nx = dx / d;
-        const nz = dz / d;
-        const overlap = minD - d;
-        this.playerX += nx * overlap;
-        this.playerZ += nz * overlap;
-
-        const impactSpeed = -(this.playerVx * nx + this.playerVz * nz);
-        if (impactSpeed > 0) {
-          this.playerVx += nx * impactSpeed * 1.38;
-          this.playerVz += nz * impactSpeed * 1.38;
-          this.playerVx *= 0.72;
-          this.playerVz *= 0.72;
-          if (impactSpeed > 6.5 && this.impactCooldown <= 0) {
-            const norm = Math.min(1, impactSpeed / 32);
-            const dmg = Math.round(norm * (c.kind === 'building' || c.kind === 'tower' ? 18 : 11));
-            this.applyDamage(dmg, impactSpeed, nx, nz);
-            this.impactCooldown = 0.28;
-            // Hard crash cancels active unbanked drift
-            if (this.driftPoints > 0 && impactSpeed > 15) {
-              this.driftPoints = 0;
-              this.driftMultiplier = 1;
-              this.driftTime = 0;
-              this.isDrifting = false;
-              this.showToast('DRIFT LOST', 'Hard collision', 'red');
-            }
-          }
-        }
-      }
-    }
-
-    // Flexible 4-wheel terrain sampling (smooth bridge ramps & bumpy off-road hill climbing!)
-    const hWB = p.wheelBase * 0.5;
-    const hTW = p.trackWidth * 0.5;
-    const flX = this.playerX + nFwdX * hWB - nRightX * hTW;
-    const flZ = this.playerZ + nFwdZ * hWB - nRightZ * hTW;
-    const frX = this.playerX + nFwdX * hWB + nRightX * hTW;
-    const frZ = this.playerZ + nFwdZ * hWB + nRightZ * hTW;
-    const rlX = this.playerX - nFwdX * hWB - nRightX * hTW;
-    const rlZ = this.playerZ - nFwdZ * hWB - nRightZ * hTW;
-    const rrX = this.playerX - nFwdX * hWB + nRightX * hTW;
-    const rrZ = this.playerZ - nFwdZ * hWB + nRightZ * hTW;
-    const hFL = this.world.groundHeightAt(flX, flZ);
-    const hFR = this.world.groundHeightAt(frX, frZ);
-    const hRL = this.world.groundHeightAt(rlX, rlZ);
-    const hRR = this.world.groundHeightAt(rrX, rrZ);
-
-    const targetY = (hFL + hFR + hRL + hRR) * 0.25 + 0.08;
-    const prevY = this.playerY;
-    this.playerY = THREE.MathUtils.damp(this.playerY, targetY, 22, dt);
-    const verticalVel = (this.playerY - prevY) / Math.max(0.001, dt);
-
-    // Exact surface plane normal from 4 tire contacts
-    const pitchSlope = ((hFL + hFR) - (hRL + hRR)) * 0.5;
-    const rollSlope = ((hFR + hRR) - (hFL + hRL)) * 0.5;
-    _v1.set(nFwdX * p.wheelBase, pitchSlope, nFwdZ * p.wheelBase);
-    _v2.set(nRightX * p.trackWidth, rollSlope, nRightZ * p.trackWidth);
-    _normal.crossVectors(_v2, _v1).normalize();
-    if (_normal.y < 0) _normal.negate();
-    _smoothNormal.lerp(_normal, 1 - Math.exp(-11 * dt)).normalize();
-
-    // Update suspension pitch, roll & bounce (Buggy bounces eagerly on terrain!)
-    const targetPitch = -accel * 0.003 * p.bodyPitchFactor * 14;
-    const targetRoll = THREE.MathUtils.clamp(-lateralSpeed * 0.016 * p.bodyRollFactor * 12, -0.2, 0.2);
-    this.chassisPitch = THREE.MathUtils.damp(this.chassisPitch, THREE.MathUtils.clamp(targetPitch, -0.14, 0.14), 8.5, dt);
-    this.chassisRoll = THREE.MathUtils.damp(this.chassisRoll, targetRoll, 9.5, dt);
-
-    const terrainBump = (Math.abs(verticalVel) * 0.045 + (isOffroad ? Math.sin(performance.now() * 0.032) * 0.014 * speedFactor : 0)) * p.suspensionBounce;
-    const springF = -p.suspensionStiffness * this.chassisBob - p.suspensionDamping * this.chassisBobVel;
-    this.chassisBobVel += (springF + terrainBump * 13) * dt;
-    this.chassisBob = THREE.MathUtils.clamp(this.chassisBob + this.chassisBobVel * dt, -0.2, 0.24);
+    const forwardSpeed = this.playerVx * nFwdX + this.playerVz * nFwdZ;
+    const lateralSpeed = this.playerVx * nRightX + this.playerVz * nRightZ;
+    const speedMag = Math.hypot(this.playerVx, this.playerVz);
+    const speedNorm = Math.min(1, speedMag / p.maxSpeed);
 
     // Apply transforms to vehicle model
     this.playerRig.root.position.set(this.playerX, this.playerY, this.playerZ);
@@ -1262,33 +1772,36 @@ export class BattleDriveEngine {
     this.playerRig.body.rotation.set(this.chassisPitch, 0, this.chassisRoll);
 
     // Front wheel steering visuals, interior steering wheel & rolling wheel spin
-    this.playerSteerAngle = THREE.MathUtils.damp(this.playerSteerAngle, steerInput * 0.52, 13, dt);
+    this.playerSteerAngle = THREE.MathUtils.damp(this.playerSteerAngle, this.smoothSteer * 0.54, 14, rawDt);
     for (const pivot of this.playerRig.frontWheelPivots) {
       pivot.rotation.y = this.playerSteerAngle;
     }
     if (this.playerRig.steeringWheel) {
       this.playerRig.steeringWheel.rotation.z = -this.playerSteerAngle * 2.2;
     }
-    this.wheelSpinAngle += (forwardSpeed / p.wheelRadiusRear) * dt;
+    const customMetrics = this.customVehicles[this.selectedVehicle]?.loaded.metrics;
+    const effWheelRadius = customMetrics ? customMetrics.wheelRadiusRear : p.wheelRadiusRear;
+    this.wheelSpinAngle += (forwardSpeed / Math.max(0.25, effWheelRadius)) * dt;
     for (const w of this.playerRig.wheelSpinners) {
       w.rotation.x = -this.wheelSpinAngle;
     }
 
-    // Dynamic brake light & reverse light bloom intensity
+    // Dynamic brake light & reverse light intensity
     const brakingVisual = brake > 0.1 || handbrake;
-    this.playerRig.brakeLightsMat.emissiveIntensity = brakingVisual ? 4.6 : 1.7;
-    this.playerRig.reverseLightsMat.emissiveIntensity = forwardSpeed < -0.6 ? 3.4 : 0.1;
+    this.playerRig.brakeLightsMat.emissiveIntensity = brakingVisual ? 4.8 : 1.7;
+    this.playerRig.reverseLightsMat.emissiveIntensity = forwardSpeed < -0.6 ? 3.6 : 0.1;
 
     // Speed & RPM calculation
     const speedKmh = Math.round(speedMag * 3.6);
     if (speedKmh > this.topSpeedKmh) this.topSpeedKmh = speedKmh;
-    const speedNorm = Math.min(1, speedMag / p.maxSpeed);
     const gearNorm = (speedNorm * 4.9) % 1;
     this.rpmRatio = speedMag < 1 ? throttle * 0.3 : 0.28 + gearNorm * 0.65 + throttle * 0.1;
 
-    // Drift & Combo System (UP TO x8 COMBO!)
+    // Drift & Combo System (up to x8 combo)
     const slipAngle = speedMag > 5 ? Math.abs(Math.atan2(lateralSpeed, Math.max(2, Math.abs(forwardSpeed)))) : 0;
-    const activeDriftNow = (slipAngle > 0.2 && speedMag > 9) || (handbrake && Math.abs(lateralSpeed) > 3.2 && speedMag > 8);
+    const activeDriftNow =
+      this.playerGrounded &&
+      ((slipAngle > 0.2 && speedMag > 9) || (handbrake && Math.abs(lateralSpeed) > 3.0 && speedMag > 7.5));
     if (activeDriftNow) {
       this.isDrifting = true;
       this.driftGraceTimer = 0.72;
@@ -1296,7 +1809,8 @@ export class BattleDriveEngine {
       const mult = Math.min(8, 1 + Math.floor(this.driftTime / 0.85));
       this.driftMultiplier = mult;
       if (mult > this.bestCombo) this.bestCombo = mult;
-      this.driftPoints += (speedMag * (2.6 + slipAngle * 5.2)) * rawDt * 1.45;
+      const driftUpgradeMult = 1 + this.upgrades.drift * 0.18;
+      this.driftPoints += (speedMag * (2.6 + slipAngle * 5.2)) * rawDt * 1.45 * driftUpgradeMult;
     } else if (this.isDrifting) {
       this.driftGraceTimer -= rawDt;
       if (this.driftGraceTimer <= 0) {
@@ -1305,7 +1819,7 @@ export class BattleDriveEngine {
     }
 
     // Particle FX: Dust clouds, tire skid marks, exhaust smoke
-    this.emitVehicleParticles(rawDt, speedMag, forwardSpeed, throttle, activeDriftNow || handbrake);
+    this.emitVehicleParticles(rawDt, speedMag, forwardSpeed, throttle, activeDriftNow || (handbrake && this.playerGrounded && speedMag > 6));
 
     // Update AI Rivals & check Vehicle Takedown collisions
     this.updateRivals(dt, true);
@@ -1324,36 +1838,418 @@ export class BattleDriveEngine {
     const driftAudio = activeDriftNow ? Math.min(1, slipAngle * 1.65) : handbrake && speedMag > 6 ? 0.55 : 0;
     this.audio.updateVehicleAudio(true, this.rpmRatio, throttle, driftAudio, this.surface, p, planeProx);
 
-    // Smooth Chase Camera with FOV Speed Boost & Impact Shake
-    const camDist = this.cameraPreset === 0 ? 10.6 : 7.6;
-    const camHeight = this.cameraPreset === 0 ? 4.15 : 2.95;
-    const lagYaw = this.playerYaw - THREE.MathUtils.clamp(lateralSpeed * 0.015, -0.22, 0.22);
-    const chX = this.playerX + Math.sin(lagYaw) * camDist;
-    const chZ = this.playerZ + Math.cos(lagYaw) * camDist;
-    const chGround = this.world.groundHeightAt(chX, chZ);
-    const chY = Math.max(chGround + 1.5, this.playerY + camHeight);
+    // PUBG-Style Smooth 3rd-Person Chase Camera
+    this.updateChaseCamera(rawDt, nFwdX, nFwdZ, lateralSpeed, speedNorm, this.lastAccel);
+  }
 
-    _camDesired.set(chX, chY, chZ);
-    this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, _camDesired.x, 7.5, rawDt);
-    this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, _camDesired.y, 6.2, rawDt);
-    this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _camDesired.z, 7.5, rawDt);
+  private stepVehiclePhysics(
+    dt: number,
+    p: (typeof VEHICLE_MAP)[VehicleId]['physics'],
+    throttle: number,
+    brake: number,
+    targetSteer: number,
+    handbrake: boolean,
+  ): void {
+    // Surface classification under vehicle
+    this.surface = this.world.getSurfaceAt(this.playerX, this.playerZ);
+    const isRoughSurface =
+      this.surface === 'dirt' || this.surface === 'grass' || this.surface === 'sand' || this.surface === 'gravel';
 
-    // Impact shake
-    if (this.camShake > 0.005) {
-      this.camera.position.x += (Math.random() - 0.5) * this.camShake * 0.9;
-      this.camera.position.y += (Math.random() - 0.5) * this.camShake * 0.6;
-      this.camShake *= Math.exp(-10 * rawDt);
+    // Basis vectors (forward is -sin(yaw), -cos(yaw); right is cos(yaw), -sin(yaw))
+    const fwdX = -Math.sin(this.playerYaw);
+    const fwdZ = -Math.cos(this.playerYaw);
+    const rightX = Math.cos(this.playerYaw);
+    const rightZ = -Math.sin(this.playerYaw);
+
+    let forwardSpeed = this.playerVx * fwdX + this.playerVz * fwdZ;
+    let lateralSpeed = this.playerVx * rightX + this.playerVz * rightZ;
+    const speedMag = Math.hypot(this.playerVx, this.playerVz);
+
+    // Smooth steering input with faster return-to-center (natural mobile + keyboard feel)
+    const steerResp = Math.abs(targetSteer) > Math.abs(this.smoothSteer) ? 9.5 : 13.5;
+    this.smoothSteer = THREE.MathUtils.damp(this.smoothSteer, targetSteer, steerResp, dt);
+
+    // Surface top speed & rolling resistance multipliers
+    const engineBoost = 1 + this.upgrades.engine * 0.07;
+    const surfaceSpeedMult =
+      this.surface === 'asphalt'
+        ? 1.0
+        : this.surface === 'shoulder'
+          ? 0.96
+          : this.surface === 'gravel'
+            ? 0.92
+            : this.surface === 'sand'
+              ? Math.min(0.84, p.offroadSpeedMult * 0.88)
+              : p.offroadSpeedMult;
+    const effectiveMaxSpeed = p.maxSpeed * surfaceSpeedMult * engineBoost;
+
+    // Progressive longitudinal acceleration, braking, engine braking & reverse gear
+    let accel = 0;
+    if (this.playerGrounded) {
+      if (throttle > 0.01) {
+        const ratio = Math.max(0, forwardSpeed / effectiveMaxSpeed);
+        // Stronger low-end torque tapering realistically near top speed
+        const torqueCurve = Math.max(0.22, 1 - ratio * ratio * 0.78);
+        const surfAccelMult = this.surface === 'sand' ? 0.78 : this.surface === 'grass' ? 0.88 : this.surface === 'gravel' ? 0.92 : 1.0;
+        accel += p.accelForce * engineBoost * surfAccelMult * throttle * torqueCurve;
+      }
+      if (brake > 0.01) {
+        if (forwardSpeed > 1.2) {
+          accel -= p.brakeForce * brake;
+        } else if (forwardSpeed > -p.reverseMaxSpeed) {
+          accel -= p.accelForce * 0.68 * brake;
+        }
+      }
+      if (throttle < 0.01 && brake < 0.01 && Math.abs(forwardSpeed) > 0.15) {
+        // Realistic engine braking when coasting off throttle
+        accel -= Math.sign(forwardSpeed) * p.engineBrake;
+      }
+      if (handbrake && Math.abs(forwardSpeed) > 1.5) {
+        // Handbrake slows slightly while kicking out the tail for drifting
+        accel -= Math.sign(forwardSpeed) * 6.4;
+      }
+    }
+    this.lastAccel = accel;
+
+    const surfaceRollDrag =
+      this.surface === 'sand'
+        ? 0.92
+        : this.surface === 'grass'
+          ? 0.62
+          : this.surface === 'gravel'
+            ? 0.44
+            : this.surface === 'dirt'
+              ? 0.34
+              : 0.12;
+    forwardSpeed += accel * dt;
+    forwardSpeed *= Math.exp(-(surfaceRollDrag + Math.abs(forwardSpeed) * p.drag) * dt);
+    if (Math.abs(forwardSpeed) < 0.1 && throttle < 0.01 && brake < 0.01) forwardSpeed = 0;
+    forwardSpeed = THREE.MathUtils.clamp(forwardSpeed, -p.reverseMaxSpeed, effectiveMaxSpeed * 1.08);
+
+    // Speed-sensitive steering (responsive at low speed, stable & controlled at top speed)
+    const speedFactor = THREE.MathUtils.clamp(Math.abs(forwardSpeed) / 6.5, 0, 1);
+    const highSpeedTrim = 1 - Math.min(0.46, (Math.abs(forwardSpeed) / 52) * 0.46);
+    const dirSign = forwardSpeed >= -0.35 ? 1 : -1;
+    const airSteerMult = this.playerGrounded ? 1.0 : 0.25;
+    let yawRate = this.smoothSteer * p.turnRate * speedFactor * highSpeedTrim * dirSign * airSteerMult;
+
+    // Controlled high-speed drift & handbrake power-slide
+    const autoLooseSlide =
+      this.playerGrounded &&
+      (this.surface === 'dirt' || this.surface === 'sand' || this.surface === 'gravel') &&
+      p.gripDirt < 5.5 &&
+      Math.abs(this.smoothSteer) > 0.62 &&
+      speedMag > 14;
+    const sliding = this.playerGrounded && (handbrake || autoLooseSlide) && speedMag > 6.2;
+    if (sliding && Math.abs(this.smoothSteer) > 0.08) {
+      yawRate *= p.driftYawBoost;
+    }
+    this.playerYaw += yawRate * dt;
+
+    // Recompute basis after yaw update
+    const nFwdX = -Math.sin(this.playerYaw);
+    const nFwdZ = -Math.cos(this.playerYaw);
+    const nRightX = Math.cos(this.playerYaw);
+    const nRightZ = -Math.sin(this.playerYaw);
+
+    // Surface-aware tire lateral grip
+    let baseGrip = p.gripAsphalt;
+    if (this.surface === 'shoulder') baseGrip = (p.gripAsphalt + p.gripGravel) * 0.5;
+    else if (this.surface === 'gravel') baseGrip = p.gripGravel;
+    else if (this.surface === 'sand') baseGrip = p.gripSand;
+    else if (this.surface === 'dirt') baseGrip = p.gripDirt;
+    else if (this.surface === 'grass') baseGrip = p.gripGrass;
+
+    const lateralGrip = this.playerGrounded
+      ? sliding
+        ? baseGrip * p.driftGripMult
+        : baseGrip
+      : 0.4;
+    lateralSpeed *= Math.exp(-lateralGrip * dt);
+
+    // Smooth counter-steer recovery boost when exiting a drift
+    if (this.playerGrounded && !sliding && Math.abs(lateralSpeed) > 1.5) {
+      lateralSpeed *= Math.exp(-p.driftStability * 0.4 * dt);
     }
 
-    // Dynamic FOV boost at high speed!
-    const targetFov = (this.cameraPreset === 0 ? 58 : 62) + speedNorm * 16;
+    // Subtle outward tail whip during handbrake drift initiation
+    if (this.playerGrounded && handbrake && Math.abs(this.smoothSteer) > 0.15 && forwardSpeed > 8) {
+      lateralSpeed += this.smoothSteer * 5.0 * dt;
+    }
+
+    // Reconstruct world horizontal velocity
+    this.playerVx = nFwdX * forwardSpeed + nRightX * lateralSpeed;
+    this.playerVz = nFwdZ * forwardSpeed + nRightZ * lateralSpeed;
+
+    // Integrate horizontal position
+    const moveX = this.playerVx * dt;
+    const moveZ = this.playerVz * dt;
+    this.playerX += moveX;
+    this.playerZ += moveZ;
+    this.distanceMeters += Math.hypot(moveX, moveZ);
+    this.updateMissionProgress('distance', 0);
+
+    // World boundary clamp
+    const maxCoordX = this.customWorld ? 1120 : this.world.playableHalfSize;
+    const maxCoordZ = this.world.playableHalfSize;
+    if (Math.abs(this.playerX) > maxCoordX) {
+      this.playerX = Math.sign(this.playerX) * maxCoordX;
+      this.playerVx *= -0.35;
+    }
+    if (Math.abs(this.playerZ) > maxCoordZ) {
+      this.playerZ = Math.sign(this.playerZ) * maxCoordZ;
+      this.playerVz *= -0.35;
+    }
+    if (this.world.isDeepWater(this.playerX, this.playerZ)) {
+      this.playerX -= moveX * 1.45;
+      this.playerZ -= moveZ * 1.45;
+      this.playerVx *= -0.32;
+      this.playerVz *= -0.32;
+      this.particles.spawnDust(this.playerX, this.world.waterLevel + 0.5, this.playerZ, 0, 3.2, 0, 0xd8eef5, 1.0, 3.6, 0.72, 1.05);
+    }
+
+    // World static obstacle collision (uses real measured GLB footprint if loaded)
+    const customMetrics = this.customVehicles[this.selectedVehicle]?.loaded.metrics;
+    const playerRadius = customMetrics ? customMetrics.collisionRadius : p.collisionRadius;
+    for (let i = 0; i < this.world.colliders.length; i++) {
+      const c = this.world.colliders[i];
+      const dx = this.playerX - c.x;
+      const dz = this.playerZ - c.z;
+      const minD = playerRadius + c.radius;
+      const dSq = dx * dx + dz * dz;
+      if (dSq < minD * minD && dSq > 1e-5) {
+        const d = Math.sqrt(dSq);
+        const nx = dx / d;
+        const nz = dz / d;
+        const overlap = minD - d;
+        this.playerX += nx * overlap;
+        this.playerZ += nz * overlap;
+
+        const impactSpeed = -(this.playerVx * nx + this.playerVz * nz);
+        if (impactSpeed > 0) {
+          // Mass-damped solid bounce without unrealistic pinballing
+          const restitution = c.kind === 'building' || c.kind === 'tower' ? 0.28 : 0.36;
+          this.playerVx += nx * impactSpeed * (1 + restitution);
+          this.playerVz += nz * impactSpeed * (1 + restitution);
+          this.playerVx *= 0.78;
+          this.playerVz *= 0.78;
+          if (impactSpeed > 6.0 && this.impactCooldown <= 0) {
+            const norm = Math.min(1, impactSpeed / 30);
+            const dmg = Math.round(norm * (c.kind === 'building' || c.kind === 'tower' ? 17 : 10));
+            this.applyDamage(dmg, impactSpeed, nx, nz);
+            this.impactCooldown = 0.28;
+            if (this.driftPoints > 0 && impactSpeed > 15) {
+              this.driftPoints = 0;
+              this.driftMultiplier = 1;
+              this.driftTime = 0;
+              this.isDrifting = false;
+              this.showToast('DRIFT LOST', 'Hard collision', 'red');
+            }
+          }
+        }
+      }
+    }
+
+    // 4-wheel terrain contact sampling (uses measured GLB wheelbase/trackWidth if loaded)
+    const effWheelBase = customMetrics ? customMetrics.wheelBase : p.wheelBase;
+    const effTrackWidth = customMetrics ? customMetrics.trackWidth : p.trackWidth;
+    const hWB = effWheelBase * 0.5;
+    const hTW = effTrackWidth * 0.5;
+    const hFL = this.world.groundHeightAt(this.playerX + nFwdX * hWB - nRightX * hTW, this.playerZ + nFwdZ * hWB - nRightZ * hTW);
+    const hFR = this.world.groundHeightAt(this.playerX + nFwdX * hWB + nRightX * hTW, this.playerZ + nFwdZ * hWB + nRightZ * hTW);
+    const hRL = this.world.groundHeightAt(this.playerX - nFwdX * hWB - nRightX * hTW, this.playerZ - nFwdZ * hWB - nRightZ * hTW);
+    const hRR = this.world.groundHeightAt(this.playerX - nFwdX * hWB + nRightX * hTW, this.playerZ - nFwdZ * hWB + nRightZ * hTW);
+
+    const targetY = (hFL + hFR + hRL + hRR) * 0.25 + 0.08;
+    const prevY = this.playerY;
+
+    // Gravity & airborne ground-contact detection (prevents falling through terrain & unrealistic bouncing)
+    const wasGrounded = this.playerGrounded;
+    if (this.playerY > targetY + 0.28 || this.playerVy > 1.2) {
+      this.playerGrounded = false;
+      this.playerVy -= GRAVITY * 1.45 * dt; // slightly brisk arcade-real gravity
+      this.playerY += this.playerVy * dt;
+      if (this.playerY <= targetY) {
+        const landingSpeed = Math.abs(this.playerVy);
+        this.playerY = targetY;
+        this.playerVy = 0;
+        this.playerGrounded = true;
+        if (!wasGrounded && landingSpeed > 3.2) {
+          this.chassisBobVel -= Math.min(2.2, landingSpeed * 0.24);
+          if (this.cameraSettings.shakeEnabled) {
+            this.camShake = Math.max(this.camShake, Math.min(0.65, landingSpeed * 0.06));
+          }
+          if (landingSpeed > 7.5) {
+            this.audio.playImpact(Math.min(0.45, landingSpeed / 22));
+          }
+        }
+      }
+    } else {
+      const groundDelta = (targetY - prevY) / Math.max(0.001, dt);
+      // Launch gently only on fast hill crests; otherwise hug terrain smoothly
+      if (groundDelta < -6.5 && speedMag > 22) {
+        this.playerGrounded = false;
+        this.playerVy = Math.max(-2.5, Math.min(4.2, groundDelta * 0.25));
+      } else {
+        this.playerY = THREE.MathUtils.damp(this.playerY, targetY, 22, dt);
+        this.playerVy = Math.max(-4, Math.min(4, (this.playerY - prevY) / Math.max(0.001, dt)));
+        this.playerGrounded = true;
+      }
+    }
+
+    // Exact surface plane normal from 4 wheel contact points
+    const pitchSlope = (hFL + hFR - (hRL + hRR)) * 0.5;
+    const rollSlope = (hFR + hRR - (hFL + hRL)) * 0.5;
+    _v1.set(nFwdX * effWheelBase, pitchSlope, nFwdZ * effWheelBase);
+    _v2.set(nRightX * effTrackWidth, rollSlope, nRightZ * effTrackWidth);
+    _normal.crossVectors(_v2, _v1).normalize();
+    if (_normal.y < 0) _normal.negate();
+    _smoothNormal.lerp(_normal, 1 - Math.exp((this.playerGrounded ? -11 : -3.5) * dt)).normalize();
+
+    // Suspension pitch, body roll & spring-damper vertical bounce
+    const targetPitch = this.playerGrounded ? -accel * 0.0032 * p.bodyPitchFactor * 14 : THREE.MathUtils.clamp(this.playerVy * 0.025, -0.18, 0.18);
+    const bodyRollDemand = (-lateralSpeed * 0.017 * p.bodyRollFactor * 13) / Math.max(0.65, p.rolloverStability);
+    const targetRoll = THREE.MathUtils.clamp(bodyRollDemand, -0.24, 0.24);
+    this.chassisPitch = THREE.MathUtils.damp(this.chassisPitch, THREE.MathUtils.clamp(targetPitch, -0.16, 0.16), 8.2, dt);
+    this.chassisRoll = THREE.MathUtils.damp(this.chassisRoll, targetRoll, 9.2, dt);
+
+    const verticalBump = this.playerGrounded
+      ? (Math.abs(this.playerVy) * 0.042 +
+          (isRoughSurface
+            ? Math.sin(performance.now() * 0.032) * (this.surface === 'gravel' ? 0.022 : 0.014) * speedFactor
+            : 0)) *
+        p.suspensionBounce
+      : 0;
+    const springF = -p.suspensionStiffness * this.chassisBob - p.suspensionDamping * this.chassisBobVel;
+    this.chassisBobVel += (springF + verticalBump * 13) * dt;
+    this.chassisBob = THREE.MathUtils.clamp(this.chassisBob + this.chassisBobVel * dt, -0.24, 0.24);
+
+    // Subtle rough-terrain camera tremor
+    if (this.cameraSettings.shakeEnabled && isRoughSurface && this.playerGrounded && speedMag > 16) {
+      const roughness = this.surface === 'gravel' ? 0.09 : this.surface === 'sand' ? 0.06 : 0.04;
+      this.camShake = Math.max(this.camShake, roughness * (speedMag / p.maxSpeed));
+    }
+
+    // Rollover detection & smooth self-righting recovery on extreme tilt
+    const slopeTilt = Math.acos(THREE.MathUtils.clamp(_smoothNormal.y, -1, 1));
+    if (slopeTilt > 0.78 && speedMag < 8) {
+      this.rolloverTimer += dt;
+      if (!this.rolloverWarned && this.rolloverTimer > 0.5) {
+        this.rolloverWarned = true;
+        this.showToast('STEEP TILT', 'Press R to recover or hold tight', 'gold');
+      }
+      if (this.rolloverTimer > 1.8) {
+        this.resetVehicle();
+        return;
+      }
+    } else {
+      this.rolloverTimer = 0;
+      this.rolloverWarned = false;
+    }
+  }
+
+  private updateChaseCamera(
+    rawDt: number,
+    nFwdX: number,
+    nFwdZ: number,
+    lateralSpeed: number,
+    speedNorm: number,
+    accel: number,
+  ): void {
+    // Mode 3: Hood / Bumper Camera
+    if (this.cameraPreset === 3) {
+      const hx = this.playerX + nFwdX * 1.45;
+      const hz = this.playerZ + nFwdZ * 1.45;
+      const hy = this.playerY + 1.52 + this.chassisBob * 0.6;
+      this.camera.position.set(hx, hy, hz);
+      if (this.cameraSettings.shakeEnabled && this.camShake > 0.005) {
+        this.camera.position.x += (Math.random() - 0.5) * this.camShake * 0.4;
+        this.camera.position.y += (Math.random() - 0.5) * this.camShake * 0.28;
+        this.camShake *= Math.exp(-10 * rawDt);
+      }
+      const hoodFov = 66 + speedNorm * 16;
+      this.camera.fov = THREE.MathUtils.damp(this.camera.fov, hoodFov, 5.2, rawDt);
+      this.camera.updateProjectionMatrix();
+      const pitchOff = Math.tan(THREE.MathUtils.degToRad(this.cameraSettings.angleDeg)) * 12;
+      _camLookTarget.set(this.playerX + nFwdX * 36, this.playerY + 1.38 - pitchOff * 0.25, this.playerZ + nFwdZ * 36);
+      this.camera.lookAt(_camLookTarget);
+      return;
+    }
+
+    // PUBG-style smooth chase camera parameters adjusted by user Camera Settings
+    const userDist = this.cameraSettings.distance;
+    const userHeight = this.cameraSettings.height;
+    const camCfg =
+      this.cameraPreset === 1
+        ? { dist: userDist * 0.78, height: userHeight * 0.76, lookAhead: 12.0, baseFov: 61, fovBoost: 15, yawDamp: 7.4, posDamp: 9.2 }
+        : this.cameraPreset === 2
+          ? { dist: userDist * 1.55, height: userHeight * 1.45, lookAhead: 10.5, baseFov: 58, fovBoost: 13, yawDamp: 5.2, posDamp: 6.5 }
+          : { dist: userDist, height: userHeight, lookAhead: 10.0, baseFov: 57, fovBoost: 15, yawDamp: 6.4, posDamp: 8.2 };
+
+    // Smoothly track vehicle heading + steering anticipation + slight drift lag
+    const targetCamYaw =
+      this.playerYaw +
+      this.smoothSteer * 0.08 -
+      THREE.MathUtils.clamp(lateralSpeed * 0.015, -0.24, 0.24);
+    let yawDiff = targetCamYaw - this.camYaw;
+    while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
+    while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
+    this.camYaw += yawDiff * (1 - Math.exp(-camCfg.yawDamp * rawDt));
+
+    // Acceleration/braking lag + dynamic high-speed pullback
+    const targetLag = THREE.MathUtils.clamp(accel * 0.055, -0.85, 1.15);
+    this.camLagDist = THREE.MathUtils.damp(this.camLagDist, targetLag, 5.2, rawDt);
+    const speedPullback = speedNorm * 2.2;
+    let effectiveDist = Math.max(4.4, camCfg.dist + speedPullback + this.camLagDist);
+
+    const dirX = Math.sin(this.camYaw);
+    const dirZ = Math.cos(this.camYaw);
+
+    // Lightweight building collider occlusion check so camera never passes inside buildings
+    for (let i = 0; i < this.world.colliders.length; i++) {
+      const c = this.world.colliders[i];
+      if (c.kind !== 'building' && c.kind !== 'tower') continue;
+      const dx = c.x - this.playerX;
+      const dz = c.z - this.playerZ;
+      const proj = dx * dirX + dz * dirZ;
+      if (proj < 0 || proj > effectiveDist + c.radius) continue;
+      const perpSq = dx * dx + dz * dz - proj * proj;
+      const hitRad = c.radius + 1.2;
+      if (perpSq < hitRad * hitRad) {
+        const hitDist = Math.max(4.2, proj - Math.sqrt(Math.max(0, hitRad * hitRad - perpSq)));
+        if (hitDist < effectiveDist) effectiveDist = hitDist;
+      }
+    }
+
+    const chX = this.playerX + dirX * effectiveDist;
+    const chZ = this.playerZ + dirZ * effectiveDist;
+    const chGround = this.world.groundHeightAt(chX, chZ);
+    const pitchBiasY = Math.tan(THREE.MathUtils.degToRad(this.cameraSettings.angleDeg)) * (effectiveDist * 0.25);
+    const chY = Math.max(chGround + 1.35, this.playerY + camCfg.height + pitchBiasY);
+
+    _camDesired.set(chX, chY, chZ);
+    this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, _camDesired.x, camCfg.posDamp, rawDt);
+    this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, _camDesired.y, 6.8, rawDt);
+    this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _camDesired.z, camCfg.posDamp, rawDt);
+
+    // Impact & rough-terrain shake
+    if (this.cameraSettings.shakeEnabled && this.camShake > 0.005) {
+      this.camera.position.x += (Math.random() - 0.5) * this.camShake * 0.85;
+      this.camera.position.y += (Math.random() - 0.5) * this.camShake * 0.55;
+      this.camShake *= Math.exp(-10 * rawDt);
+    } else if (!this.cameraSettings.shakeEnabled) {
+      this.camShake = 0;
+    }
+
+    // Dynamic FOV boost at high speed
+    const targetFov = camCfg.baseFov + speedNorm * camCfg.fovBoost;
     this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 4.8, rawDt);
     this.camera.updateProjectionMatrix();
 
     _camLookTarget.set(
-      this.playerX + nFwdX * (this.cameraPreset === 0 ? 7.5 : 9.5),
-      this.playerY + 1.35,
-      this.playerZ + nFwdZ * (this.cameraPreset === 0 ? 7.5 : 9.5),
+      this.playerX + nFwdX * camCfg.lookAhead,
+      this.playerY + 1.32 - pitchBiasY * 0.45,
+      this.playerZ + nFwdZ * camCfg.lookAhead,
     );
     this.camera.lookAt(_camLookTarget);
   }
@@ -1365,11 +2261,18 @@ export class BattleDriveEngine {
     throttle: number,
     drifting: boolean,
   ): void {
-    const isDirt = this.surface === 'dirt' || this.surface === 'grass' || this.surface === 'shoulder';
+    const isOffroad =
+      this.surface === 'dirt' ||
+      this.surface === 'grass' ||
+      this.surface === 'shoulder' ||
+      this.surface === 'sand' ||
+      this.surface === 'gravel';
+    if (this.graphics.particles === 'low' && !drifting) return;
+    const pMult = this.graphics.particles === 'low' ? 2.4 : this.graphics.particles === 'normal' ? 1.45 : 1.0;
 
     // Exhaust smoke puffs
     this.exhaustTimer += dt;
-    if (this.exhaustTimer > (throttle > 0.2 ? 0.085 : 0.22)) {
+    if (this.exhaustTimer > (throttle > 0.2 ? 0.085 : 0.22) * pMult) {
       this.exhaustTimer = 0;
       for (const tip of this.playerRig.exhaustTips) {
         _v1.copy(tip).applyQuaternion(this.playerRig.root.quaternion).add(this.playerRig.root.position);
@@ -1389,15 +2292,24 @@ export class BattleDriveEngine {
       }
     }
 
-    // Tire dust clouds (heavy golden ochre on dirt, light warm haze on asphalt)
+    // Tire dust clouds colored by surface (sand, dirt, gravel, grass, asphalt haze)
     this.dustTimer += dt;
-    const dustInterval = drifting ? 0.025 : isDirt && speedMag > 5 ? 0.045 : 0.095;
+    const dustInterval = drifting ? 0.025 : isOffroad && speedMag > 5 ? 0.042 : 0.095;
     if (this.dustTimer >= dustInterval && (speedMag > 6 || drifting)) {
       this.dustTimer = 0;
-      const dustCol = isDirt ? 0xc29c6d : 0xb5b3ac;
-      const scaleBase = isDirt ? (drifting ? 1.05 : 0.72) : drifting ? 0.78 : 0.35;
-      const scaleEnd = isDirt ? (drifting ? 3.8 : 2.6) : drifting ? 2.8 : 1.3;
-      const life = isDirt ? 0.85 : 0.58;
+      const dustCol =
+        this.surface === 'sand'
+          ? 0xd9c295
+          : this.surface === 'gravel'
+            ? 0xa69f92
+            : this.surface === 'dirt'
+              ? 0xc29c6d
+              : this.surface === 'grass'
+                ? 0x999d73
+                : 0xb5b3ac;
+      const scaleBase = isOffroad ? (drifting ? 1.12 : 0.78) : drifting ? 0.78 : 0.35;
+      const scaleEnd = isOffroad ? (drifting ? 3.9 : 2.8) : drifting ? 2.8 : 1.3;
+      const life = this.surface === 'sand' ? 0.95 : isOffroad ? 0.85 : 0.58;
       for (const offset of this.playerRig.rearWheelOffsets) {
         _v1.copy(offset).applyQuaternion(this.playerRig.root.quaternion).add(this.playerRig.root.position);
         this.particles.spawnDust(
@@ -1411,7 +2323,7 @@ export class BattleDriveEngine {
           scaleBase,
           scaleEnd,
           life,
-          isDirt ? 1.0 : 0.9,
+          isOffroad ? 1.0 : 0.9,
         );
       }
     }
@@ -1429,7 +2341,7 @@ export class BattleDriveEngine {
           _v1.z,
           this.playerYaw,
           _v2,
-          isDirt,
+          isOffroad,
         );
       }
     }
@@ -1440,6 +2352,7 @@ export class BattleDriveEngine {
     if (banked >= 25) {
       this.score += banked;
       this.updateBestScore();
+      this.updateMissionProgress('drift', banked);
       this.audio.playBankDrift(this.driftMultiplier);
       // Smooth drift-exit turbo kick!
       const fwdX = -Math.sin(this.playerYaw);
@@ -1480,7 +2393,8 @@ export class BattleDriveEngine {
 
   private updateRivals(dt: number, checkCollisions: boolean): void {
     const playerSpeed = Math.hypot(this.playerVx, this.playerVz);
-    const pRadius = VEHICLE_MAP[this.selectedVehicle].physics.collisionRadius;
+    const pRadius = this.customVehicles[this.selectedVehicle]?.loaded.metrics.collisionRadius
+      ?? VEHICLE_MAP[this.selectedVehicle].physics.collisionRadius;
 
     for (let i = 0; i < this.rivals.length; i++) {
       const r = this.rivals[i];
@@ -1592,7 +2506,10 @@ export class BattleDriveEngine {
             this.playerVx *= 0.82;
             this.playerVz *= 0.82;
             this.score += 150;
+            this.runCoins += 35;
+            this.addCoins(35);
             this.takedowns += 1;
+            this.updateMissionProgress('takedowns', 1);
             this.updateBestScore();
             this.armor = Math.max(1, this.armor - 4); // small graze damage for thrilling risk/reward
             this.slowMoTimer = 0.24; // juicy slow-mo impact feel!
@@ -1607,7 +2524,7 @@ export class BattleDriveEngine {
               1.35,
               0xffcb57,
             );
-            this.showToast('VEHICLE TAKEDOWN', '+150 PTS', 'gold');
+            this.showToast('VEHICLE TAKEDOWN', '+150 PTS · +35 Coins', 'gold');
           } else {
             // Minor bump
             r.hitCooldown = 0.5;
@@ -1735,13 +2652,15 @@ export class BattleDriveEngine {
     const pDist = Math.hypot(this.playerX - s.crateX, this.playerZ - s.crateZ);
     if (s.crateY - s.groundY < 5.5 && pDist <= 10.6) {
       this.score += 500;
+      this.runCoins += 75;
+      this.addCoins(75);
       this.timeLeft += 10;
       this.supplyDropsCollected += 1;
       this.armor = Math.min(this.armorMax, this.armor + this.armorMax * 0.4);
       this.updateBestScore();
       this.audio.playSupplyPickup();
       this.particles.spawnSparkBurst(s.crateX, s.crateY + 1.4, s.crateZ, 28, 1.2, 0xff5a4a);
-      this.showToast('SUPPLY DROP +500', '+10s Time · +40% Armor', 'red');
+      this.showToast('SUPPLY DROP +500', '+75 Coins · +10s · +40% Armor', 'red');
       s.active = false;
       s.cooldownTimer = 21;
       this.supplyDropObj.group.visible = false;
@@ -1826,9 +2745,15 @@ export class BattleDriveEngine {
       playerYaw: this.playerYaw,
       rivals: this.rivals.map((r) => ({ x: r.x, z: r.z, yaw: r.yaw, alive: r.alive })),
       muted: this.audio.isMuted(),
-      cameraLabel: this.cameraPreset === 0 ? 'Chase' : 'Close',
+      cameraLabel: CAMERA_MODE_LABELS[this.cameraPreset],
+      cameraMode: this.cameraPreset,
       toast: this.toast,
       hitFlash: this.hitFlash,
+      coins: this.coins,
+      runCoins: this.runCoins,
+      coinStreak: this.coinStreak,
+      fps: this.fps,
+      activeMission: this.activeMission ? { ...this.activeMission } : null,
     });
   }
 
@@ -1854,6 +2779,7 @@ export class BattleDriveEngine {
     });
     this.customVehicles = {};
 
+    this.clearWorldCoins();
     this.audio.dispose();
     this.particles.dispose();
     if (this.customWorld) {

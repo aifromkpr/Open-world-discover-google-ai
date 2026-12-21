@@ -1,18 +1,31 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react';
-import { Play, RotateCcw, SlidersHorizontal, Smartphone, Upload, Warehouse } from 'lucide-react';
+import { MonitorCog, Play, RotateCcw, SlidersHorizontal, Smartphone, Upload, Warehouse } from 'lucide-react';
 import { BattleDriveEngine } from './game/engine';
 import {
+  type CameraSettings,
+  DEFAULT_CAMERA_SETTINGS,
+  DEFAULT_ENVIRONMENT_COLORS,
+  DEFAULT_GRAPHICS_SETTINGS,
   DEFAULT_TOUCH_LAYOUT,
+  DEFAULT_UPGRADES,
+  GRAPHICS_PRESETS,
+  type GraphicsSettings,
   type HudSnapshot,
   type InputState,
   type TouchLayoutConfig,
+  UPGRADE_META,
+  type UpgradeKey,
+  VEHICLE_MAP,
   type VehicleId,
+  type VehicleUpgrades,
 } from './game/types';
 import { GarageMenu, type CustomModelBadge } from './components/GarageMenu';
 import { DriveSyncModal } from './components/DriveSyncModal';
+import { GraphicsSettingsModal } from './components/GraphicsSettingsModal';
 import { TacticalHud } from './components/TacticalHud';
 import { GameOverOverlay } from './components/GameOverOverlay';
 import type { IslandMapData } from './components/Minimap';
+import { requestAiCopilot, requestAiMission } from './services/gameAi';
 import {
   clearAllCachedAssets,
   deleteCachedAsset,
@@ -24,10 +37,13 @@ import { optimizeGlbBuffer, type GlbOptimizationStats } from './game/assetOptimi
 import { classifyDriveGlb, type AssetSlot } from './services/googleDrive';
 
 const TOUCH_LAYOUT_KEY = 'battle_drive_touch_layout_v1';
+const GRAPHICS_KEY = 'battle_drive_graphics_v1';
+const CAMERA_KEY = 'battle_drive_camera_v1';
+const UPGRADES_KEY = 'battle_drive_upgrades_v1';
 
 const INITIAL_HUD: HudSnapshot = {
   mode: 'menu',
-  vehicleId: 'uaz',
+  vehicleId: 'buggy',
   speedKmh: 0,
   rpmRatio: 0,
   gear: 'N',
@@ -55,10 +71,107 @@ const INITIAL_HUD: HudSnapshot = {
   playerYaw: 0,
   rivals: [],
   muted: false,
-  cameraLabel: 'Chase',
+  cameraLabel: '3rd Person',
+  cameraMode: 0,
   toast: null,
   hitFlash: 0,
+  coins: 0,
+  runCoins: 0,
+  coinStreak: 0,
+  fps: 60,
+  activeMission: null,
 };
+
+function loadSavedGraphics(): GraphicsSettings {
+  try {
+    const raw = localStorage.getItem(GRAPHICS_KEY);
+    if (!raw) {
+      return {
+        ...DEFAULT_GRAPHICS_SETTINGS,
+        colors: { ...DEFAULT_ENVIRONMENT_COLORS },
+      };
+    }
+    const parsed = JSON.parse(raw) as Partial<GraphicsSettings>;
+    const presetKey =
+      parsed.preset && GRAPHICS_PRESETS[parsed.preset]
+        ? parsed.preset
+        : DEFAULT_GRAPHICS_SETTINGS.preset;
+    return {
+      ...DEFAULT_GRAPHICS_SETTINGS,
+      ...GRAPHICS_PRESETS[presetKey],
+      ...parsed,
+      preset: presetKey,
+      timeOfDay:
+        parsed.timeOfDay === 'day' || parsed.timeOfDay === 'sunset' || parsed.timeOfDay === 'night'
+          ? parsed.timeOfDay
+          : DEFAULT_GRAPHICS_SETTINGS.timeOfDay,
+      shadowQuality:
+        parsed.shadowQuality === 'off' ||
+        parsed.shadowQuality === 'low' ||
+        parsed.shadowQuality === 'medium' ||
+        parsed.shadowQuality === 'high'
+          ? parsed.shadowQuality
+          : parsed.shadows === false
+            ? 'off'
+            : DEFAULT_GRAPHICS_SETTINGS.shadowQuality,
+      exposure:
+        typeof parsed.exposure === 'number' && Number.isFinite(parsed.exposure)
+          ? Math.min(1.35, Math.max(0.55, parsed.exposure))
+          : DEFAULT_GRAPHICS_SETTINGS.exposure,
+      fogDensity:
+        typeof parsed.fogDensity === 'number' && Number.isFinite(parsed.fogDensity)
+          ? Math.min(1, Math.max(0, parsed.fogDensity))
+          : DEFAULT_GRAPHICS_SETTINGS.fogDensity,
+      colors: {
+        ...DEFAULT_ENVIRONMENT_COLORS,
+        ...(parsed.colors ?? {}),
+      },
+    };
+  } catch {
+    return {
+      ...DEFAULT_GRAPHICS_SETTINGS,
+      colors: { ...DEFAULT_ENVIRONMENT_COLORS },
+    };
+  }
+}
+
+function loadSavedCamera(): CameraSettings {
+  try {
+    const raw = localStorage.getItem(CAMERA_KEY);
+    if (!raw) return { ...DEFAULT_CAMERA_SETTINGS };
+    const parsed = JSON.parse(raw) as Partial<CameraSettings>;
+    return {
+      distance:
+        typeof parsed.distance === 'number' && Number.isFinite(parsed.distance)
+          ? Math.min(16, Math.max(5, parsed.distance))
+          : DEFAULT_CAMERA_SETTINGS.distance,
+      height:
+        typeof parsed.height === 'number' && Number.isFinite(parsed.height)
+          ? Math.min(8, Math.max(2, parsed.height))
+          : DEFAULT_CAMERA_SETTINGS.height,
+      angleDeg:
+        typeof parsed.angleDeg === 'number' && Number.isFinite(parsed.angleDeg)
+          ? Math.min(24, Math.max(-12, parsed.angleDeg))
+          : DEFAULT_CAMERA_SETTINGS.angleDeg,
+      shakeEnabled:
+        typeof parsed.shakeEnabled === 'boolean'
+          ? parsed.shakeEnabled
+          : DEFAULT_CAMERA_SETTINGS.shakeEnabled,
+    };
+  } catch {
+    return { ...DEFAULT_CAMERA_SETTINGS };
+  }
+}
+
+function loadSavedUpgrades(): VehicleUpgrades {
+  try {
+    const raw = localStorage.getItem(UPGRADES_KEY);
+    if (!raw) return DEFAULT_UPGRADES;
+    return { ...DEFAULT_UPGRADES, ...(JSON.parse(raw) as Partial<VehicleUpgrades>) };
+  } catch {
+    return DEFAULT_UPGRADES;
+  }
+}
 
 function loadSavedTouchLayout(): TouchLayoutConfig {
   try {
@@ -105,6 +218,16 @@ export default function App() {
     label: null,
     error: null,
   });
+  const [graphicsOpen, setGraphicsOpen] = useState(false);
+  const [graphicsSettings, setGraphicsSettings] = useState<GraphicsSettings>(() => loadSavedGraphics());
+  const [cameraSettings, setCameraSettings] = useState<CameraSettings>(() => loadSavedCamera());
+  const [upgrades, setUpgrades] = useState<VehicleUpgrades>(() => loadSavedUpgrades());
+  const [missionLoading, setMissionLoading] = useState(false);
+  const [missionError, setMissionError] = useState<string | null>(null);
+  const [copilotMessage, setCopilotMessage] = useState<string | null>(null);
+  const [copilotLoading, setCopilotLoading] = useState(false);
+  const [copilotError, setCopilotError] = useState<string | null>(null);
+  const copilotTimerRef = useRef<number | null>(null);
 
   // Detect narrow portrait mobile viewports to gently recommend landscape play
   useEffect(() => {
@@ -170,6 +293,46 @@ export default function App() {
         setCachedAssets(mapBySlot);
         if (Object.keys(badges).length > 0) {
           setCustomModels((prev) => ({ ...prev, ...badges }));
+        }
+
+        // Check zero-404 asset manifest for repo-bundled default vehicle/map GLBs
+        try {
+          const res = await fetch('/assets/manifest.json');
+          if (res.ok && engineRef.current === engine) {
+            const manifest = (await res.json()) as {
+              vehicle?: string | null;
+              vehicleSlot?: VehicleId;
+              map?: string | null;
+            };
+            const vSlot: VehicleId = manifest.vehicleSlot ?? 'buggy';
+            if (manifest.vehicle && !mapBySlot[vSlot]) {
+              const vRes = await fetch(`/assets/${encodeURIComponent(manifest.vehicle)}`);
+              if (vRes.ok && engineRef.current === engine) {
+                const vBuf = await vRes.arrayBuffer();
+                const info = await engine.importVehicleGlb(vSlot, vBuf, manifest.vehicle, false, true);
+                engine.setVehicle(vSlot, false);
+                setCustomModels((prev) => ({
+                  ...prev,
+                  [vSlot]: { fileName: info.fileName, wheelCount: info.wheelCount },
+                }));
+              }
+            }
+            if (manifest.map && !mapBySlot.map) {
+              const mRes = await fetch(`/assets/${encodeURIComponent(manifest.map)}`);
+              if (mRes.ok && engineRef.current === engine) {
+                const mBuf = await mRes.arrayBuffer();
+                const info = await engine.importMapGlb(mBuf, manifest.map);
+                setActiveMapName(info.mapName);
+                setMapData({
+                  coastCanvas: info.coastCanvas,
+                  mapWorldRadius: info.mapWorldRadius,
+                  landmarks: info.landmarks,
+                });
+              }
+            }
+          }
+        } catch {
+          // ignore if manifest unavailable
         }
       });
     } catch {
@@ -469,6 +632,115 @@ export default function App() {
     engineRef.current?.setTouchInput(partial);
   }, []);
 
+  const handlePreviewGraphics = useCallback((next: GraphicsSettings) => {
+    engineRef.current?.applyGraphicsSettings(next, false);
+  }, []);
+
+  const handleApplyGraphics = useCallback((next: GraphicsSettings) => {
+    const cloned: GraphicsSettings = {
+      ...next,
+      colors: { ...DEFAULT_ENVIRONMENT_COLORS, ...next.colors },
+    };
+    setGraphicsSettings(cloned);
+    engineRef.current?.applyGraphicsSettings(cloned, true);
+    setGraphicsOpen(false);
+  }, []);
+
+  const handleCancelGraphics = useCallback(() => {
+    engineRef.current?.applyGraphicsSettings(graphicsSettings, false);
+    setGraphicsOpen(false);
+  }, [graphicsSettings]);
+
+  const handleChangeCamera = useCallback((next: CameraSettings) => {
+    setCameraSettings(next);
+    engineRef.current?.applyCameraSettings(next, true);
+  }, []);
+
+  const handleResetCamera = useCallback(() => {
+    const def = { ...DEFAULT_CAMERA_SETTINGS };
+    setCameraSettings(def);
+    engineRef.current?.resetCamera();
+  }, []);
+
+  const handleBuyUpgrade = useCallback((key: UpgradeKey) => {
+    const meta = UPGRADE_META.find((u) => u.key === key);
+    const engine = engineRef.current;
+    if (!meta || !engine) return;
+    const lvl = upgrades[key];
+    if (lvl >= 3) return;
+    const cost = meta.costs[lvl];
+    if (hud.coins < cost) return;
+    const nextUpgrades: VehicleUpgrades = { ...upgrades, [key]: lvl + 1 };
+    setUpgrades(nextUpgrades);
+    engine.addCoins(-cost);
+    engine.setUpgrades(nextUpgrades);
+  }, [upgrades, hud.coins]);
+
+  const handleGenerateMission = useCallback(async () => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    setMissionLoading(true);
+    setMissionError(null);
+    try {
+      const mission = await requestAiMission({
+        vehicleName: VEHICLE_MAP[hud.vehicleId].name,
+        mapName: activeMapName ?? 'Coastal Island',
+        coins: hud.coins,
+        bestCombo: hud.bestCombo,
+        previousGoal: hud.activeMission?.goalType,
+      });
+      engine.setActiveMission(mission);
+    } catch (err) {
+      setMissionError(err instanceof Error ? err.message : 'Could not generate AI quest.');
+    } finally {
+      setMissionLoading(false);
+    }
+  }, [hud.vehicleId, hud.coins, hud.bestCombo, hud.activeMission?.goalType, activeMapName]);
+
+  const handleAskCopilot = useCallback(async () => {
+    if (copilotTimerRef.current) {
+      window.clearTimeout(copilotTimerRef.current);
+      copilotTimerRef.current = null;
+    }
+    setCopilotLoading(true);
+    setCopilotError(null);
+    try {
+      const callout = await requestAiCopilot({
+        vehicleName: VEHICLE_MAP[hud.vehicleId].name,
+        speedKmh: hud.speedKmh,
+        armorPct: hud.armorPct,
+        combo: hud.driftMultiplier,
+        surface: hud.surface,
+        distanceKm: hud.distanceKm,
+        runCoins: hud.runCoins,
+        supplyActive: hud.supplyDropActive,
+        supplyDist: hud.supplyDropDistance,
+        missionTitle: hud.activeMission?.title,
+      });
+      setCopilotMessage(callout);
+    } catch (err) {
+      setCopilotMessage(null);
+      setCopilotError(err instanceof Error ? err.message : 'Co-pilot radio unavailable.');
+    } finally {
+      setCopilotLoading(false);
+      copilotTimerRef.current = window.setTimeout(() => {
+        setCopilotMessage(null);
+        setCopilotError(null);
+      }, 6500);
+    }
+  }, [
+    hud.vehicleId,
+    hud.speedKmh,
+    hud.armorPct,
+    hud.driftMultiplier,
+    hud.surface,
+    hud.distanceKm,
+    hud.runCoins,
+    hud.supplyDropActive,
+    hud.supplyDropDistance,
+    hud.activeMission?.title,
+  ]);
+
   return (
     <main
       className="relative w-screen h-screen overflow-hidden bg-[#0b0d10]"
@@ -506,6 +778,11 @@ export default function App() {
         <GarageMenu
           selectedId={hud.vehicleId}
           bestScore={hud.bestScore}
+          coins={hud.coins}
+          upgrades={upgrades}
+          activeMission={hud.activeMission}
+          missionLoading={missionLoading}
+          missionError={missionError}
           muted={hud.muted}
           customModels={customModels}
           activeCustomModel={customModels[hud.vehicleId] ?? null}
@@ -515,6 +792,9 @@ export default function App() {
           onSelect={handleSelectVehicle}
           onStart={handleStart}
           onToggleMute={handleToggleMute}
+          onOpenGraphics={() => setGraphicsOpen(true)}
+          onBuyUpgrade={handleBuyUpgrade}
+          onGenerateMission={() => void handleGenerateMission()}
           onImportGlb={(f) => void handleImportGlb(f)}
           onImportMapGlb={(f) => void handleImportMapGlb(f)}
           onFlipGlb={() => void handleFlipGlb()}
@@ -535,12 +815,29 @@ export default function App() {
         />
       )}
 
+      {!webglError && (
+        <GraphicsSettingsModal
+          open={graphicsOpen}
+          settings={graphicsSettings}
+          cameraSettings={cameraSettings}
+          onPreview={handlePreviewGraphics}
+          onApply={handleApplyGraphics}
+          onChangeCamera={handleChangeCamera}
+          onResetCamera={handleResetCamera}
+          onCancel={handleCancelGraphics}
+        />
+      )}
+
       {!webglError && (hud.mode === 'playing' || hud.mode === 'paused') && (
         <TacticalHud
           hud={hud}
           mapData={mapData}
           touchLayout={touchLayout}
           editControls={editControls}
+          showFps={graphicsSettings.showFps}
+          copilotMessage={copilotMessage}
+          copilotLoading={copilotLoading}
+          copilotError={copilotError}
           onChangeTouchLayout={handleChangeTouchLayout}
           onSetEditControls={handleSetEditControls}
           onTouchInput={handleTouchInput}
@@ -548,10 +845,12 @@ export default function App() {
           onToggleCamera={handleToggleCamera}
           onToggleMute={handleToggleMute}
           onTogglePause={handleTogglePause}
+          onOpenGraphics={() => setGraphicsOpen(true)}
+          onAskCopilot={() => void handleAskCopilot()}
         />
       )}
 
-      {!webglError && hud.mode === 'paused' && !editControls && (
+      {!webglError && hud.mode === 'paused' && !editControls && !graphicsOpen && (
         <div className="fixed inset-0 z-30 flex items-center justify-center p-4 bg-black/55">
           <div className="hud-surface-strong rounded-lg w-full max-w-xs p-5 text-center border border-white/15">
             <h2 className="font-display font-extrabold text-3xl text-white tracking-tight">
@@ -565,6 +864,14 @@ export default function App() {
               >
                 <Play className="w-4 h-4 fill-slate-950" />
                 <span>Resume</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setGraphicsOpen(true)}
+                className="flex items-center justify-center gap-2 rounded-md py-2 font-display font-bold text-base text-sky-300 bg-white/10 hover:bg-white/15 transition-colors cursor-pointer"
+              >
+                <MonitorCog className="w-4 h-4" />
+                <span>Graphics Settings</span>
               </button>
               <button
                 type="button"

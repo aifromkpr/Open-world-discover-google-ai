@@ -87,7 +87,7 @@ export function classifyDriveGlb(fileName: string): AssetSlot | 'skip' {
   if (n.includes('uaz') || n.includes('jeep') || n.includes('suv') || n.includes('4x4') || n.includes('rover')) {
     return 'uaz';
   }
-  if (n.includes('buggy') || n.includes('dune') || n.includes('atv') || n.includes('sand')) {
+  if (n.includes('buggy') || n.includes('dune') || n.includes('atv') || n.includes('sand') || n.includes('2 seater') || n.includes('2-seater') || n.includes('pubg_car')) {
     return 'buggy';
   }
   if (n.includes('dacia') || n.includes('sedan') || n.includes('lada') || n.includes('taxi') || n.includes('classic')) {

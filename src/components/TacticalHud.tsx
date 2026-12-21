@@ -1,7 +1,10 @@
 import { useEffect, useState } from 'react';
 import {
   Camera,
+  Coins,
+  MonitorCog,
   Pause,
+  Radio,
   RotateCcw,
   Shield,
   SlidersHorizontal,
@@ -23,6 +26,10 @@ interface TacticalHudProps {
   mapData: IslandMapData | null;
   touchLayout: TouchLayoutConfig;
   editControls: boolean;
+  showFps: boolean;
+  copilotMessage: string | null;
+  copilotLoading: boolean;
+  copilotError: string | null;
   onChangeTouchLayout: (next: TouchLayoutConfig) => void;
   onSetEditControls: (editing: boolean) => void;
   onTouchInput: (partial: Partial<InputState>) => void;
@@ -30,6 +37,8 @@ interface TacticalHudProps {
   onToggleCamera: () => void;
   onToggleMute: () => void;
   onTogglePause: () => void;
+  onOpenGraphics: () => void;
+  onAskCopilot: () => void;
 }
 
 function formatTimer(seconds: number): string {
@@ -44,6 +53,10 @@ export function TacticalHud({
   mapData,
   touchLayout,
   editControls,
+  showFps,
+  copilotMessage,
+  copilotLoading,
+  copilotError,
   onChangeTouchLayout,
   onSetEditControls,
   onTouchInput,
@@ -51,6 +64,8 @@ export function TacticalHud({
   onToggleCamera,
   onToggleMute,
   onTogglePause,
+  onOpenGraphics,
+  onAskCopilot,
 }: TacticalHudProps) {
   const [showTouch, setShowTouch] = useState(false);
   const [showFullMap, setShowFullMap] = useState(false);
@@ -98,6 +113,16 @@ export function TacticalHud({
     onSetEditControls(true);
   };
 
+  const mission = hud.activeMission;
+  const missionUnit =
+    mission?.goalType === 'distance'
+      ? 'km'
+      : mission?.goalType === 'coins'
+        ? 'coins'
+        : mission?.goalType === 'takedowns'
+          ? 'KO'
+          : 'pts';
+
   return (
     <div className="fixed inset-0 z-20 pointer-events-none select-none">
       {/* Subtle red impact vignette */}
@@ -114,8 +139,8 @@ export function TacticalHud({
 
       {/* TOP ROW (kept ultra-compact for landscape mobile screens) */}
       <div className="flex items-start justify-between gap-2 p-2.5 sm:p-3.5">
-        {/* Top-Left: Island Minimap Radar (tap to expand!) */}
-        <div className="shrink-0">
+        {/* Top-Left: Island Minimap Radar (tap to expand!) + Optional FPS */}
+        <div className="flex flex-col items-start gap-1.5 shrink-0">
           <Minimap
             mapData={mapData}
             playerX={hud.playerX}
@@ -128,22 +153,40 @@ export function TacticalHud({
             supplyDistance={hud.supplyDropDistance}
             onOpenFullMap={() => setShowFullMap(true)}
           />
+          {showFps && (
+            <div className="hud-surface rounded px-2 py-0.5 font-mono-num text-[10px] font-bold text-emerald-300">
+              {hud.fps} FPS
+            </div>
+          )}
         </div>
 
-        {/* Top-Center: Score & Countdown Timer */}
+        {/* Top-Center: Score, Coins & Countdown Timer */}
         <div className="flex flex-col items-center gap-1.5">
-          <div className="hud-surface rounded-md px-3.5 sm:px-5 py-1.5 sm:py-2 flex items-center gap-3.5 sm:gap-6">
+          <div className="hud-surface rounded-md px-3 sm:px-5 py-1.5 sm:py-2 flex items-center gap-3 sm:gap-5">
             <div className="text-center">
               <div className="text-[10px] text-slate-400 leading-none">Score</div>
-              <div className="font-mono-num text-base sm:text-xl font-bold text-white leading-tight mt-0.5">
+              <div className="font-mono-num text-sm sm:text-xl font-bold text-white leading-tight mt-0.5">
                 {hud.score.toLocaleString()}
+              </div>
+            </div>
+            <div className="w-px h-6 bg-white/15" />
+            <div className="text-center">
+              <div className="text-[10px] text-slate-400 leading-none flex items-center justify-center gap-1">
+                <Coins className="w-3 h-3 text-amber-400" />
+                <span>Coins</span>
+              </div>
+              <div className="font-mono-num text-sm sm:text-xl font-bold text-amber-300 leading-tight mt-0.5">
+                {hud.runCoins}
+                {hud.coinStreak >= 2 && (
+                  <span className="text-[10px] text-sky-300 ml-1">×{hud.coinStreak}</span>
+                )}
               </div>
             </div>
             <div className="w-px h-6 bg-white/15" />
             <div className="text-center">
               <div className="text-[10px] text-slate-400 leading-none">Time</div>
               <div
-                className={`font-mono-num text-base sm:text-xl font-bold leading-tight mt-0.5 ${
+                className={`font-mono-num text-sm sm:text-xl font-bold leading-tight mt-0.5 ${
                   timeLow ? 'text-red-400' : 'text-amber-400'
                 }`}
               >
@@ -151,6 +194,19 @@ export function TacticalHud({
               </div>
             </div>
           </div>
+
+          {/* Active AI Mission Compact Strip */}
+          {mission && !mission.completed && (
+            <div className="hud-surface rounded px-3 py-1 border border-sky-400/40 flex items-center gap-2 text-[10px] sm:text-[11px]">
+              <span className="text-sky-300 font-semibold truncate max-w-[140px] sm:max-w-[200px]">
+                {mission.title}
+              </span>
+              <span className="font-mono-num text-white">
+                {mission.progress}/{mission.target} {missionUnit}
+              </span>
+              <span className="font-mono-num text-amber-300">+{mission.rewardCoins}</span>
+            </div>
+          )}
 
           {/* Live Drift Combo Banner */}
           {hud.isDrifting && hud.driftPoints >= 15 && (
@@ -170,7 +226,7 @@ export function TacticalHud({
 
         {/* Top-Right: Armor Bar & Quick Controls */}
         <div className="flex flex-col items-end gap-1.5 shrink-0">
-          <div className="hud-surface rounded-md px-2.5 sm:px-3 py-1.5 w-[132px] sm:w-[172px]">
+          <div className="hud-surface rounded-md px-2.5 sm:px-3 py-1.5 w-[138px] sm:w-[178px]">
             <div className="flex items-center justify-between text-[11px] sm:text-xs mb-1">
               <span className={`flex items-center gap-1 font-medium ${armorLow ? 'text-red-400' : 'text-slate-200'}`}>
                 <Shield className="w-3.5 h-3.5" />
@@ -191,7 +247,26 @@ export function TacticalHud({
             </div>
           </div>
 
-          <div className="pointer-events-auto flex items-center gap-1">
+          <div className="pointer-events-auto flex items-center gap-1 flex-wrap justify-end max-w-[240px]">
+            <button
+              type="button"
+              disabled={copilotLoading}
+              onClick={onAskCopilot}
+              title="AI Co-Pilot radio callout"
+              aria-label="AI Co-Pilot radio callout"
+              className="hud-surface hover:bg-white/10 disabled:opacity-60 rounded-md p-1.5 sm:p-2 text-sky-300 transition-colors cursor-pointer"
+            >
+              <Radio className={`w-3.5 h-3.5 sm:w-4 sm:h-4 ${copilotLoading ? 'animate-pulse' : ''}`} />
+            </button>
+            <button
+              type="button"
+              onClick={onOpenGraphics}
+              title="Graphics settings"
+              aria-label="Graphics settings"
+              className="hud-surface hover:bg-white/10 rounded-md p-1.5 sm:p-2 text-slate-200 transition-colors cursor-pointer"
+            >
+              <MonitorCog className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+            </button>
             <button
               type="button"
               onClick={() => setShowTouch((v) => !v)}
@@ -224,11 +299,12 @@ export function TacticalHud({
             <button
               type="button"
               onClick={onToggleCamera}
-              title="Switch camera (C)"
+              title={`Switch camera (C) · ${hud.cameraLabel}`}
               aria-label="Switch camera"
-              className="hud-surface hover:bg-white/10 rounded-md p-1.5 sm:p-2 text-slate-200 transition-colors cursor-pointer"
+              className="hud-surface hover:bg-white/10 rounded-md px-2 py-1.5 sm:py-2 text-slate-100 flex items-center gap-1 transition-colors cursor-pointer"
             >
-              <Camera className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+              <Camera className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-amber-300" />
+              <span className="hidden md:inline text-[10px] font-medium whitespace-nowrap">{hud.cameraLabel}</span>
             </button>
             <button
               type="button"
@@ -256,7 +332,7 @@ export function TacticalHud({
       {hud.toast && !editControls && !showFullMap && (
         <div
           key={hud.toast.id}
-          className={`fixed top-[23%] left-1/2 animate-toast-pop hud-surface-strong rounded-md px-5 py-2 border text-center ${toastBorder}`}
+          className={`fixed top-[25%] left-1/2 animate-toast-pop hud-surface-strong rounded-md px-5 py-2 border text-center ${toastBorder}`}
         >
           <div className="font-display font-extrabold text-xl sm:text-2xl tracking-wide leading-none text-white">
             {hud.toast.title}
@@ -264,6 +340,25 @@ export function TacticalHud({
           {hud.toast.subtitle && (
             <div className="text-[11px] font-medium mt-0.5 opacity-90">{hud.toast.subtitle}</div>
           )}
+        </div>
+      )}
+
+      {/* AI Co-Pilot Radio Callout Strip */}
+      {(copilotMessage || copilotError) && !editControls && !showFullMap && (
+        <div
+          className={`fixed ${
+            showTouch ? 'top-[46%] left-3' : 'bottom-14 left-3.5'
+          } max-w-[300px] hud-surface-strong rounded-md px-3 py-2 border ${
+            copilotError ? 'border-rose-400/50' : 'border-sky-400/50'
+          }`}
+        >
+          <div className="flex items-center gap-1.5 text-[10px] font-semibold text-sky-300 uppercase tracking-wide">
+            <Radio className="w-3 h-3" />
+            <span>AI Co-Pilot</span>
+          </div>
+          <p className={`text-xs mt-0.5 leading-snug ${copilotError ? 'text-rose-200' : 'text-slate-100'}`}>
+            {copilotError ?? copilotMessage}
+          </p>
         </div>
       )}
 
@@ -316,9 +411,11 @@ export function TacticalHud({
           <span className="text-white/25">·</span>
           <span><strong className="text-white">Space</strong> Drift</span>
           <span className="text-white/25">·</span>
-          <span><strong className="text-white">Tab</strong> Map</span>
+          <span><strong className="text-white">C</strong> {hud.cameraLabel}</span>
           <span className="text-white/25">·</span>
-          <span><strong className="text-white">R</strong> Reset</span>
+          <span><strong className="text-white">V</strong> Center Cam</span>
+          <span className="text-white/25">·</span>
+          <span><strong className="text-white">Tab</strong> Map</span>
         </div>
       )}
 

@@ -2,7 +2,7 @@ export type VehicleId = 'uaz' | 'buggy' | 'dacia' | 'mirado';
 
 export type GameMode = 'menu' | 'playing' | 'paused' | 'gameover';
 
-export type SurfaceType = 'asphalt' | 'shoulder' | 'dirt' | 'grass';
+export type SurfaceType = 'asphalt' | 'shoulder' | 'dirt' | 'sand' | 'gravel' | 'grass';
 
 export type GameOverReason = 'wrecked' | 'timeout' | null;
 
@@ -19,14 +19,18 @@ export interface VehiclePhysicsConfig {
   reverseMaxSpeed: number; // m/s
   accelForce: number; // m/s^2
   brakeForce: number; // m/s^2
+  engineBrake: number; // m/s^2 deceleration when coasting off throttle
   drag: number; // aerodynamic drag factor
   turnRate: number; // rad/s baseline steering authority
   gripAsphalt: number; // lateral friction on asphalt
   gripDirt: number; // lateral friction on dirt
+  gripSand: number; // lateral friction on sand
+  gripGravel: number; // lateral friction on gravel
   gripGrass: number; // lateral friction on grass
   driftGripMult: number; // lateral friction multiplier during handbrake
   driftYawBoost: number; // extra yaw turn-in during handbrake
   driftStability: number; // counter-steer recovery rate
+  rolloverStability: number; // higher = resists overturning harder
   mass: number; // affects collision momentum & takedown resilience
   armorMax: number; // hit points
   suspensionStiffness: number;
@@ -75,16 +79,20 @@ export const VEHICLES: VehicleSpec[] = [
       maxSpeed: 41, // ~148 km/h
       offroadSpeedMult: 0.95,
       reverseMaxSpeed: 15,
-      accelForce: 22.0,
-      brakeForce: 33,
-      drag: 0.0082,
-      turnRate: 2.65,
+      accelForce: 15.5,
+      brakeForce: 32,
+      engineBrake: 3.4,
+      drag: 0.0085,
+      turnRate: 2.55,
       gripAsphalt: 9.8,
       gripDirt: 8.2,
+      gripSand: 6.4,
+      gripGravel: 7.4,
       gripGrass: 7.2,
       driftGripMult: 0.27,
-      driftYawBoost: 1.55,
-      driftStability: 3.6,
+      driftYawBoost: 1.52,
+      driftStability: 3.8,
+      rolloverStability: 0.85,
       mass: 1.48,
       armorMax: 140,
       suspensionStiffness: 40,
@@ -120,16 +128,20 @@ export const VEHICLES: VehicleSpec[] = [
       maxSpeed: 46, // ~166 km/h
       offroadSpeedMult: 1.0,
       reverseMaxSpeed: 16,
-      accelForce: 29.0,
+      accelForce: 20.5,
       brakeForce: 34,
-      drag: 0.0072,
-      turnRate: 3.0,
-      gripAsphalt: 8.0,
-      gripDirt: 7.2,
-      gripGrass: 6.5,
+      engineBrake: 3.8,
+      drag: 0.0074,
+      turnRate: 2.95,
+      gripAsphalt: 8.2,
+      gripDirt: 7.5,
+      gripSand: 6.6,
+      gripGravel: 7.0,
+      gripGrass: 6.6,
       driftGripMult: 0.23,
-      driftYawBoost: 1.82,
-      driftStability: 3.0,
+      driftYawBoost: 1.8,
+      driftStability: 3.2,
+      rolloverStability: 0.96,
       mass: 0.92,
       armorMax: 100,
       suspensionStiffness: 26,
@@ -165,16 +177,20 @@ export const VEHICLES: VehicleSpec[] = [
       maxSpeed: 49, // ~176 km/h
       offroadSpeedMult: 0.85,
       reverseMaxSpeed: 15,
-      accelForce: 23.5,
+      accelForce: 16.5,
       brakeForce: 35,
-      drag: 0.0066,
-      turnRate: 2.75,
-      gripAsphalt: 10.2,
-      gripDirt: 5.9,
-      gripGrass: 5.2,
+      engineBrake: 3.2,
+      drag: 0.0068,
+      turnRate: 2.68,
+      gripAsphalt: 10.4,
+      gripDirt: 6.0,
+      gripSand: 4.5,
+      gripGravel: 5.8,
+      gripGrass: 5.3,
       driftGripMult: 0.25,
       driftYawBoost: 1.62,
-      driftStability: 3.3,
+      driftStability: 3.4,
+      rolloverStability: 0.92,
       mass: 1.18,
       armorMax: 115,
       suspensionStiffness: 36,
@@ -210,16 +226,20 @@ export const VEHICLES: VehicleSpec[] = [
       maxSpeed: 56, // ~202 km/h
       offroadSpeedMult: 0.82,
       reverseMaxSpeed: 17,
-      accelForce: 27.5,
-      brakeForce: 37,
-      drag: 0.006,
-      turnRate: 2.85,
-      gripAsphalt: 9.0,
-      gripDirt: 4.8,
-      gripGrass: 4.2,
+      accelForce: 19.2,
+      brakeForce: 38,
+      engineBrake: 3.0,
+      drag: 0.0062,
+      turnRate: 2.8,
+      gripAsphalt: 9.2,
+      gripDirt: 4.9,
+      gripSand: 3.8,
+      gripGravel: 4.6,
+      gripGrass: 4.3,
       driftGripMult: 0.2,
       driftYawBoost: 1.88,
-      driftStability: 2.8,
+      driftStability: 2.9,
+      rolloverStability: 1.0,
       mass: 1.32,
       armorMax: 110,
       suspensionStiffness: 46,
@@ -302,6 +322,181 @@ export interface HudToast {
   tone: 'gold' | 'red' | 'blue' | 'purple';
 }
 
+export type CameraMode = 0 | 1 | 2 | 3;
+
+export const CAMERA_MODE_LABELS: Record<CameraMode, string> = {
+  0: '3rd Person',
+  1: 'Close Rear',
+  2: 'Wide Far',
+  3: 'Hood Cam',
+};
+
+export interface CameraSettings {
+  distance: number; // 5 .. 16 m offset multiplier around default chase view
+  height: number; // 2.0 .. 8.0 m above vehicle
+  angleDeg: number; // -12 .. +24 degrees look pitch bias
+  shakeEnabled: boolean;
+}
+
+export const DEFAULT_CAMERA_SETTINGS: CameraSettings = {
+  distance: 8.4,
+  height: 3.8,
+  angleDeg: 0,
+  shakeEnabled: true,
+};
+
+export type GraphicsPreset = 'low' | 'medium' | 'high' | 'ultra';
+export type DrawDistanceLevel = 'near' | 'normal' | 'far';
+export type ParticleLevel = 'low' | 'normal' | 'high';
+export type TimeOfDay = 'day' | 'sunset' | 'night';
+export type ShadowQuality = 'off' | 'low' | 'medium' | 'high';
+
+export interface EnvironmentColors {
+  grass: string;
+  terrain: string;
+  road: string;
+  sky: string;
+  fog: string;
+  building: string;
+}
+
+export const DEFAULT_ENVIRONMENT_COLORS: EnvironmentColors = {
+  grass: '#4d7335', // natural PUBG Erangel green
+  terrain: '#8f7958', // natural dry soil & coastal sand
+  road: '#454a52', // weathered neutral asphalt
+  sky: '#4a88c7', // natural daylight blue sky
+  fog: '#a8c3d8', // soft atmospheric horizon mist
+  building: '#9c9689', // realistic weathered concrete & plaster
+};
+
+export interface GraphicsSettings {
+  preset: GraphicsPreset;
+  resolutionScale: number; // 0.6 .. 1.0
+  shadows: boolean;
+  shadowQuality: ShadowQuality;
+  bloom: boolean;
+  ambientOcclusion: boolean;
+  waterReflections: boolean;
+  antialiasing: boolean;
+  drawDistance: DrawDistanceLevel;
+  particles: ParticleLevel;
+  timeOfDay: TimeOfDay;
+  exposure: number; // 0.55 .. 1.35
+  fogDensity: number; // 0.0 .. 1.0
+  showFps: boolean;
+  colors: EnvironmentColors;
+}
+
+export const GRAPHICS_PRESETS: Record<
+  GraphicsPreset,
+  Omit<GraphicsSettings, 'preset' | 'showFps' | 'timeOfDay' | 'exposure' | 'fogDensity' | 'colors'>
+> = {
+  low: {
+    resolutionScale: 0.65,
+    shadows: false,
+    shadowQuality: 'off',
+    bloom: false,
+    ambientOcclusion: false,
+    waterReflections: false,
+    antialiasing: false,
+    drawDistance: 'near',
+    particles: 'low',
+  },
+  medium: {
+    resolutionScale: 0.85,
+    shadows: true,
+    shadowQuality: 'low',
+    bloom: false,
+    ambientOcclusion: false,
+    waterReflections: false,
+    antialiasing: true,
+    drawDistance: 'normal',
+    particles: 'normal',
+  },
+  high: {
+    resolutionScale: 1.0,
+    shadows: true,
+    shadowQuality: 'medium',
+    bloom: true,
+    ambientOcclusion: true,
+    waterReflections: true,
+    antialiasing: true,
+    drawDistance: 'normal',
+    particles: 'high',
+  },
+  ultra: {
+    resolutionScale: 1.0,
+    shadows: true,
+    shadowQuality: 'high',
+    bloom: true,
+    ambientOcclusion: true,
+    waterReflections: true,
+    antialiasing: true,
+    drawDistance: 'far',
+    particles: 'high',
+  },
+};
+
+export const DEFAULT_GRAPHICS_SETTINGS: GraphicsSettings = {
+  preset: 'high',
+  resolutionScale: 1.0,
+  shadows: true,
+  shadowQuality: 'medium',
+  bloom: true,
+  ambientOcclusion: true,
+  waterReflections: true,
+  antialiasing: true,
+  drawDistance: 'normal',
+  particles: 'high',
+  timeOfDay: 'day',
+  exposure: 0.96,
+  fogDensity: 0.42,
+  showFps: false,
+  colors: { ...DEFAULT_ENVIRONMENT_COLORS },
+};
+
+export type UpgradeKey = 'engine' | 'armor' | 'drift' | 'magnet';
+
+export interface VehicleUpgrades {
+  engine: number; // 0..3
+  armor: number; // 0..3
+  drift: number; // 0..3
+  magnet: number; // 0..3
+}
+
+export const DEFAULT_UPGRADES: VehicleUpgrades = {
+  engine: 0,
+  armor: 0,
+  drift: 0,
+  magnet: 0,
+};
+
+export const UPGRADE_META: Array<{ key: UpgradeKey; label: string; desc: string; costs: [number, number, number] }> = [
+  { key: 'engine', label: 'Engine', desc: '+7% Speed & Accel', costs: [120, 260, 480] },
+  { key: 'armor', label: 'Armor', desc: '+20% Hull Strength', costs: [100, 220, 420] },
+  { key: 'drift', label: 'Drift', desc: '+18% Drift Points', costs: [110, 240, 440] },
+  { key: 'magnet', label: 'Magnet', desc: '+4m Coin Pull', costs: [90, 200, 380] },
+];
+
+export type MissionGoalType = 'coins' | 'drift' | 'distance' | 'takedowns';
+
+export interface AiMission {
+  id: number;
+  title: string;
+  description: string;
+  goalType: MissionGoalType;
+  target: number;
+  progress: number;
+  rewardCoins: number;
+  completed: boolean;
+}
+
+export interface AiDebrief {
+  badge: string;
+  headline: string;
+  tip: string;
+}
+
 export interface HudSnapshot {
   mode: GameMode;
   vehicleId: VehicleId;
@@ -333,6 +528,12 @@ export interface HudSnapshot {
   rivals: MinimapEntity[];
   muted: boolean;
   cameraLabel: string;
+  cameraMode: CameraMode;
   toast: HudToast | null;
   hitFlash: number; // 0..1
+  coins: number; // total banked coins
+  runCoins: number; // coins collected this run
+  coinStreak: number; // consecutive coins grabbed quickly
+  fps: number;
+  activeMission: AiMission | null;
 }

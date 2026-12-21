@@ -10,16 +10,27 @@ import type { VehicleRig } from './vehicles';
  */
 export const GLB_TARGET_LENGTHS: Record<VehicleId, number> = {
   uaz: 4.9,
-  buggy: 4.4,
+  buggy: 4.65,
   dacia: 5.0,
   mirado: 5.4,
 };
+
+export interface MeasuredVehicleMetrics {
+  width: number;
+  height: number;
+  length: number;
+  wheelBase: number;
+  trackWidth: number;
+  wheelRadiusRear: number;
+  collisionRadius: number;
+}
 
 export interface LoadedGlbVehicle {
   rig: VehicleRig;
   wheelCount: number;
   modelWrapper: THREE.Group;
   flipped: boolean;
+  metrics: MeasuredVehicleMetrics;
 }
 
 const loader = new GLTFLoader();
@@ -108,16 +119,54 @@ export async function loadGlbVehicleRig(
     contactShadow.position.y = 0.04;
     root.add(contactShadow);
 
-    // 2. Enable shadows & detect wheel meshes/groups by common Sketchfab/Blender names
+    // 2. Preserve PBR textures/materials, optimize unused attributes, enable shadows & detect wheels
     model.updateMatrixWorld(true);
     const foundWheels: THREE.Object3D[] = [];
     const seenSet = new Set<THREE.Object3D>();
+    const seenGeoms = new Set<THREE.BufferGeometry>();
+    const seenMats = new Set<THREE.Material>();
 
     model.traverse((child) => {
-      if ((child as THREE.Mesh).isMesh) {
-        child.castShadow = true;
-        child.receiveShadow = true;
+      const mesh = child as THREE.Mesh;
+      if (mesh.isMesh) {
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        mesh.frustumCulled = true;
+
+        const geo = mesh.geometry;
+        if (geo && !seenGeoms.has(geo)) {
+          seenGeoms.add(geo);
+          if (geo.attributes.uv2) geo.deleteAttribute('uv2');
+          if (geo.attributes.uv3) geo.deleteAttribute('uv3');
+          if (geo.attributes.tangent) geo.deleteAttribute('tangent');
+        }
+
+        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        for (const mat of mats) {
+          if (!mat || seenMats.has(mat)) continue;
+          seenMats.add(mat);
+          const std = mat as THREE.MeshStandardMaterial;
+          if (geo && !std.vertexColors && geo.attributes.color) {
+            geo.deleteAttribute('color');
+          }
+          if (std.map) {
+            std.map.colorSpace = THREE.SRGBColorSpace;
+            std.map.anisotropy = 4;
+          }
+          if (std.emissiveMap) {
+            std.emissiveMap.colorSpace = THREE.SRGBColorSpace;
+          }
+          if (std.normalMap) {
+            std.normalMap.colorSpace = THREE.NoColorSpace;
+            std.normalMap.anisotropy = 4;
+          }
+          if (std.roughnessMap) std.roughnessMap.colorSpace = THREE.NoColorSpace;
+          if (std.metalnessMap) std.metalnessMap.colorSpace = THREE.NoColorSpace;
+          if (std.aoMap) std.aoMap.colorSpace = THREE.NoColorSpace;
+          std.needsUpdate = true;
+        }
       }
+
       if (isWheelCandidate(child)) {
         // Avoid grabbing child brake calipers/rims if an ancestor is already registered as a wheel
         let ancestor = child.parent;
@@ -140,12 +189,45 @@ export async function loadGlbVehicleRig(
     const frontWheelPivots: THREE.Group[] = [];
     const wheelSpinners: THREE.Object3D[] = [];
     const worldPos = new THREE.Vector3();
+    const wBox = new THREE.Box3();
+    const wSize = new THREE.Vector3();
 
     root.updateMatrixWorld(true);
     const wheelEntries = foundWheels.map((wheel) => {
       wheel.getWorldPosition(worldPos);
-      return { wheel, z: worldPos.z, x: worldPos.x };
+      wBox.setFromObject(wheel);
+      wBox.getSize(wSize);
+      return {
+        wheel,
+        z: worldPos.z,
+        x: worldPos.x,
+        y: worldPos.y,
+        radius: Math.max(0.22, Math.min(0.85, Math.max(wSize.y, wSize.z) * 0.5)),
+      };
     });
+
+    let frontZ = -p.wheelBase * 0.5;
+    let rearZ = p.wheelBase * 0.5;
+    let leftX = -p.trackWidth * 0.5;
+    let rightX = p.trackWidth * 0.5;
+    let measuredWheelRadius = p.wheelRadiusRear;
+
+    const frontEntries = wheelEntries.filter((e) => e.z < 0);
+    const rearEntries = wheelEntries.filter((e) => e.z >= 0);
+
+    if (frontEntries.length > 0 && rearEntries.length > 0) {
+      frontZ = frontEntries.reduce((s, e) => s + e.z, 0) / frontEntries.length;
+      rearZ = rearEntries.reduce((s, e) => s + e.z, 0) / rearEntries.length;
+    }
+    const leftEntries = wheelEntries.filter((e) => e.x < 0);
+    const rightEntries = wheelEntries.filter((e) => e.x >= 0);
+    if (leftEntries.length > 0 && rightEntries.length > 0) {
+      leftX = leftEntries.reduce((s, e) => s + e.x, 0) / leftEntries.length;
+      rightX = rightEntries.reduce((s, e) => s + e.x, 0) / rightEntries.length;
+    }
+    if (wheelEntries.length > 0) {
+      measuredWheelRadius = wheelEntries.reduce((s, e) => s + e.radius, 0) / wheelEntries.length;
+    }
 
     for (const entry of wheelEntries) {
       // Battle Drive forward is -Z, so negative Z = front wheels
@@ -159,13 +241,36 @@ export async function loadGlbVehicleRig(
       wheelSpinners.push(entry.wheel);
     }
 
+    // Measure final normalized chassis dimensions for accurate collision & suspension physics
+    root.updateMatrixWorld(true);
+    const normBox = new THREE.Box3().setFromObject(modelWrapper);
+    const normSize = normBox.getSize(new THREE.Vector3());
+    const measuredLength = Math.max(2.6, normSize.z);
+    const measuredWidth = Math.max(1.4, normSize.x);
+    const measuredHeight = Math.max(1.0, normSize.y);
+
+    const hasRealWheels = frontEntries.length > 0 && rearEntries.length > 0 && leftEntries.length > 0 && rightEntries.length > 0;
+    const wheelBase = hasRealWheels
+      ? Math.max(1.6, Math.abs(rearZ - frontZ))
+      : measuredLength * 0.6;
+    const trackWidth = hasRealWheels
+      ? Math.max(1.1, Math.abs(rightX - leftX))
+      : measuredWidth * 0.84;
+    const collisionRadius = THREE.MathUtils.clamp(Math.hypot(measuredWidth * 0.5, measuredLength * 0.5) * 0.72, 1.8, 3.6);
+
+    // Resize contact shadow to match the real normalized footprint
+    contactShadow.geometry.dispose();
+    const fittedShadowGeo = new THREE.PlaneGeometry(measuredWidth * 1.28, measuredLength * 1.18);
+    fittedShadowGeo.rotateX(-Math.PI / 2);
+    contactShadow.geometry = fittedShadowGeo;
+
     // Create dummy emissive materials to satisfy VehicleRig interface cleanly
     const brakeLightsMat = new THREE.MeshStandardMaterial({ color: 0xff2b2b, emissive: 0xff1c1c, emissiveIntensity: 1.8 });
     const reverseLightsMat = new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 0.1 });
     const headlightMat = new THREE.MeshStandardMaterial({ color: 0xfff8e2, emissive: 0xffe4a3, emissiveIntensity: 2.4 });
 
-    const halfWB = p.wheelBase * 0.5;
-    const halfTW = p.trackWidth * 0.5;
+    const finalRearZ = hasRealWheels ? rearZ : wheelBase * 0.5;
+    const finalHalfTW = trackWidth * 0.5;
     const rig: VehicleRig = {
       root,
       body,
@@ -174,8 +279,14 @@ export async function loadGlbVehicleRig(
       brakeLightsMat,
       reverseLightsMat,
       headlightMat,
-      exhaustTips: [new THREE.Vector3(-0.55, 0.45, halfWB + 0.65), new THREE.Vector3(0.55, 0.45, halfWB + 0.65)],
-      rearWheelOffsets: [new THREE.Vector3(-halfTW, 0.08, halfWB), new THREE.Vector3(halfTW, 0.08, halfWB)],
+      exhaustTips: [
+        new THREE.Vector3(-measuredWidth * 0.24, Math.min(0.55, measuredHeight * 0.28), measuredLength * 0.5 + 0.08),
+        new THREE.Vector3(measuredWidth * 0.24, Math.min(0.55, measuredHeight * 0.28), measuredLength * 0.5 + 0.08),
+      ],
+      rearWheelOffsets: [
+        new THREE.Vector3(-finalHalfTW, 0.08, finalRearZ),
+        new THREE.Vector3(finalHalfTW, 0.08, finalRearZ),
+      ],
       contactShadow,
     };
 
@@ -184,6 +295,15 @@ export async function loadGlbVehicleRig(
       wheelCount: foundWheels.length,
       modelWrapper,
       flipped: flip180,
+      metrics: {
+        width: measuredWidth,
+        height: measuredHeight,
+        length: measuredLength,
+        wheelBase,
+        trackWidth,
+        wheelRadiusRear: measuredWheelRadius,
+        collisionRadius,
+      },
     };
   } finally {
     if (isFile) {

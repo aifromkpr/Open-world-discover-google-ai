@@ -167,10 +167,15 @@ export class GameAudio {
     const eVol = 0.075 + throttle * 0.085 + r * 0.055;
     this.engineGain.gain.setTargetAtTime(eVol, now, 0.04);
 
-    // Drift audio differs by asphalt screech vs dirt gravel
+    // Drift & slide audio differs by asphalt screech vs loose gravel/sand/dirt
     const isAsphalt = surface === 'asphalt';
-    const dTargetFreq = isAsphalt ? 1250 + driftIntensity * 380 : 420 + driftIntensity * 180;
-    const dTargetQ = isAsphalt ? 4.2 : 1.1;
+    const isLoose = surface === 'gravel' || surface === 'sand';
+    const dTargetFreq = isAsphalt
+      ? 1250 + driftIntensity * 380
+      : isLoose
+        ? 560 + driftIntensity * 240
+        : 420 + driftIntensity * 180;
+    const dTargetQ = isAsphalt ? 4.2 : isLoose ? 1.5 : 1.1;
     const dVol = Math.min(0.24, driftIntensity * (isAsphalt ? 0.19 : 0.22));
     this.driftFilter.frequency.setTargetAtTime(dTargetFreq, now, 0.05);
     this.driftFilter.Q.setTargetAtTime(dTargetQ, now, 0.05);
@@ -275,6 +280,49 @@ export class GameAudio {
     g.connect(this.masterGain);
     osc.start(now);
     osc.stop(now + 0.24);
+  }
+
+  public playCoinPickup(streak = 1, bonus = false): void {
+    if (!this.initialized || !this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    const pitchBoost = Math.min(10, Math.max(0, streak - 1)) * 42;
+    const f1 = (bonus ? 740 : 660) + pitchBoost;
+    const f2 = f1 * (bonus ? 1.5 : 1.26);
+
+    [f1, f2].forEach((freq, idx) => {
+      if (!this.ctx || !this.masterGain) return;
+      const osc = this.ctx.createOscillator();
+      osc.type = bonus ? 'triangle' : 'sine';
+      const t = now + idx * 0.045;
+      osc.frequency.setValueAtTime(freq, t);
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(bonus ? 0.16 : 0.12, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.19);
+      osc.connect(g);
+      g.connect(this.masterGain);
+      osc.start(t);
+      osc.stop(t + 0.21);
+    });
+  }
+
+  public playRewardClaim(): void {
+    if (!this.initialized || !this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    const chord = [587.33, 739.99, 880, 1174.66];
+    chord.forEach((f, idx) => {
+      if (!this.ctx || !this.masterGain) return;
+      const osc = this.ctx.createOscillator();
+      osc.type = 'triangle';
+      const t = now + idx * 0.06;
+      osc.frequency.setValueAtTime(f, t);
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.15, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.36);
+      osc.connect(g);
+      g.connect(this.masterGain);
+      osc.start(t);
+      osc.stop(t + 0.38);
+    });
   }
 
   public playClick(): void {

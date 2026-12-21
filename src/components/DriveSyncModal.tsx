@@ -46,10 +46,7 @@ export interface DriveSyncModalProps {
 
 const SLOT_OPTIONS: Array<{ value: AssetSlot | 'skip'; label: string }> = [
   { value: 'skip', label: 'Skip' },
-  { value: 'uaz', label: 'UAZ 4X4' },
-  { value: 'buggy', label: 'Buggy' },
-  { value: 'dacia', label: 'Dacia 1300' },
-  { value: 'mirado', label: 'Mirado' },
+  { value: 'buggy', label: 'Custom Buggy' },
   { value: 'map', label: 'Game Map' },
 ];
 
