@@ -9,6 +9,7 @@ import {
   type HudSnapshot,
   type HudToast,
   type InputState,
+  type MapLandmark,
   type SurfaceType,
   VEHICLE_MAP,
   type VehicleId,
@@ -23,6 +24,14 @@ import {
 } from './vehicles';
 import { ParticleSystem } from './particles';
 import { GameAudio } from './audio';
+import { loadGlbVehicleRig, type LoadedGlbVehicle } from './gltfVehicleLoader';
+import { loadGlbMapWorld } from './gltfMapLoader';
+
+interface CustomVehicleEntry {
+  source: File | ArrayBuffer;
+  fileName: string;
+  loaded: LoadedGlbVehicle;
+}
 
 const BEST_SCORE_KEY = 'battle_drive_best_score_v1';
 const GAME_DURATION = 120; // seconds
@@ -117,6 +126,8 @@ export class BattleDriveEngine {
 
   private textures: ProceduralTextureSet;
   private world: WorldData;
+  private builtInWorld!: WorldData;
+  private customWorld: WorldData | null = null;
   private particles: ParticleSystem;
   private audio: GameAudio;
 
@@ -131,6 +142,7 @@ export class BattleDriveEngine {
   private mode: GameMode = 'menu';
   private selectedVehicle: VehicleId = 'uaz';
   private playerRig!: VehicleRig;
+  private customVehicles: Partial<Record<VehicleId, CustomVehicleEntry>> = {};
   private playerX = 0;
   private playerY = 0;
   private playerZ = 18;
@@ -335,7 +347,8 @@ export class BattleDriveEngine {
     // 6. Procedural Textures, Open World, Particles, Air-Drop & Rivals
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
     this.textures = createProceduralTextures(maxAniso);
-    this.world = buildOpenWorld(this.textures);
+    this.builtInWorld = buildOpenWorld(this.textures);
+    this.world = this.builtInWorld;
     this.scene.add(this.world.group);
 
     this.particles = new ParticleSystem(this.textures);
@@ -386,6 +399,20 @@ export class BattleDriveEngine {
     return this.world.roads;
   }
 
+  public getWorldMapData(): {
+    coastCanvas: HTMLCanvasElement;
+    mapWorldRadius: number;
+    landmarks: MapLandmark[];
+    roads: RoadPath[];
+  } {
+    return {
+      coastCanvas: this.world.coastMapCanvas,
+      mapWorldRadius: this.world.mapWorldRadius,
+      landmarks: this.world.landmarks,
+      roads: this.world.roads,
+    };
+  }
+
   public setVehicle(id: VehicleId, playSfx = true): void {
     this.selectedVehicle = id;
     if (playSfx) {
@@ -395,7 +422,8 @@ export class BattleDriveEngine {
     if (this.playerRig) {
       this.scene.remove(this.playerRig.root);
     }
-    this.playerRig = buildVehicleModel(id, this.textures);
+    const custom = this.customVehicles[id];
+    this.playerRig = custom ? custom.loaded.rig : buildVehicleModel(id, this.textures);
     this.scene.add(this.playerRig.root);
     this.armorMax = VEHICLE_MAP[id].physics.armorMax;
     this.armor = this.armorMax;
@@ -403,6 +431,161 @@ export class BattleDriveEngine {
       this.positionMenuView();
     }
     this.emitHud(true);
+  }
+
+  public async importVehicleGlb(
+    id: VehicleId,
+    source: File | ArrayBuffer,
+    fileName?: string,
+    flip180 = false,
+    silent = false,
+  ): Promise<{ fileName: string; wheelCount: number; flipped: boolean }> {
+    const resolvedName = fileName ?? (source instanceof File ? source.name : `${id}.glb`);
+    const prev = this.customVehicles[id];
+    const loaded = await loadGlbVehicleRig(id, source, this.textures, flip180);
+    if (this.disposed) {
+      this.disposeVehicleRig(loaded.rig, true);
+      throw new Error('Engine disposed');
+    }
+    if (prev) {
+      if (this.playerRig === prev.loaded.rig) {
+        this.scene.remove(prev.loaded.rig.root);
+      }
+      this.disposeVehicleRig(prev.loaded.rig, true);
+    }
+    this.customVehicles[id] = { source, fileName: resolvedName, loaded };
+    if (!silent) {
+      this.audio.unlock();
+      this.audio.playClick();
+    }
+    this.setVehicle(id, false);
+    return {
+      fileName: resolvedName,
+      wheelCount: loaded.wheelCount,
+      flipped: loaded.flipped,
+    };
+  }
+
+  public async flipCustomVehicle(
+    id: VehicleId,
+  ): Promise<{ fileName: string; wheelCount: number; flipped: boolean } | null> {
+    const entry = this.customVehicles[id];
+    if (!entry) return null;
+    const nextFlipped = !entry.loaded.flipped;
+    const loaded = await loadGlbVehicleRig(id, entry.source, this.textures, nextFlipped);
+    if (this.disposed) {
+      this.disposeVehicleRig(loaded.rig, true);
+      return null;
+    }
+    if (this.playerRig === entry.loaded.rig) {
+      this.scene.remove(entry.loaded.rig.root);
+    }
+    this.disposeVehicleRig(entry.loaded.rig, true);
+    this.customVehicles[id] = { source: entry.source, fileName: entry.fileName, loaded };
+    this.audio.unlock();
+    this.audio.playClick();
+    this.setVehicle(id, false);
+    return {
+      fileName: entry.fileName,
+      wheelCount: loaded.wheelCount,
+      flipped: loaded.flipped,
+    };
+  }
+
+  public async importMapGlb(
+    source: File | ArrayBuffer,
+    mapName: string,
+  ): Promise<{ mapName: string; landmarks: MapLandmark[]; coastCanvas: HTMLCanvasElement; mapWorldRadius: number }> {
+    const nextWorld = await loadGlbMapWorld(source, mapName);
+    if (this.disposed) {
+      nextWorld.dispose();
+      throw new Error('Engine disposed');
+    }
+    this.scene.remove(this.world.group);
+    if (this.customWorld) {
+      this.customWorld.dispose();
+    }
+    this.customWorld = nextWorld;
+    this.world = nextWorld;
+    this.scene.add(this.world.group);
+    this.respawnRivalsForCurrentWorld();
+    if (this.mode === 'menu') {
+      this.positionMenuView();
+    } else {
+      this.startGame();
+    }
+    this.emitHud(true);
+    return {
+      mapName,
+      landmarks: nextWorld.landmarks,
+      coastCanvas: nextWorld.coastMapCanvas,
+      mapWorldRadius: nextWorld.mapWorldRadius,
+    };
+  }
+
+  public clearCustomMap(): { landmarks: MapLandmark[]; coastCanvas: HTMLCanvasElement; mapWorldRadius: number } {
+    if (this.customWorld) {
+      this.scene.remove(this.customWorld.group);
+      this.customWorld.dispose();
+      this.customWorld = null;
+    }
+    this.world = this.builtInWorld;
+    if (this.world.group.parent !== this.scene) {
+      this.scene.add(this.world.group);
+    }
+    this.respawnRivalsForCurrentWorld();
+    if (this.mode === 'menu') {
+      this.positionMenuView();
+    }
+    this.emitHud(true);
+    return {
+      landmarks: this.world.landmarks,
+      coastCanvas: this.world.coastMapCanvas,
+      mapWorldRadius: this.world.mapWorldRadius,
+    };
+  }
+
+  private respawnRivalsForCurrentWorld(): void {
+    for (const r of this.rivals) {
+      this.scene.remove(r.rig.root);
+    }
+    this.rivals = [];
+    this.spawnRivals();
+  }
+
+  public clearCustomVehicle(id: VehicleId): void {
+    const entry = this.customVehicles[id];
+    if (!entry) return;
+    if (this.playerRig === entry.loaded.rig) {
+      this.scene.remove(entry.loaded.rig.root);
+    }
+    this.disposeVehicleRig(entry.loaded.rig, true);
+    delete this.customVehicles[id];
+    this.setVehicle(id, true);
+  }
+
+  private disposeVehicleRig(rig: VehicleRig, disposeTextures: boolean): void {
+    rig.root.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      mesh.geometry?.dispose();
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const mat of mats) {
+        if (!mat) continue;
+        if (disposeTextures && mesh !== rig.contactShadow) {
+          const std = mat as THREE.MeshStandardMaterial;
+          std.map?.dispose();
+          std.normalMap?.dispose();
+          std.roughnessMap?.dispose();
+          std.metalnessMap?.dispose();
+          std.emissiveMap?.dispose();
+        }
+        mat.dispose();
+      }
+    });
+    rig.brakeLightsMat.dispose();
+    rig.reverseLightsMat.dispose();
+    rig.headlightMat.dispose();
   }
 
   public startGame(): void {
@@ -433,11 +616,11 @@ export class BattleDriveEngine {
     this.toastTimer = 0;
     this.particles.clearSkids();
 
-    // Start on the straight Northbound 4-lane highway facing the sunset horizon & watchtower
-    this.playerX = 3.2;
-    this.playerZ = 34;
-    this.playerY = this.world.groundHeightAt(this.playerX, this.playerZ) + 0.1;
-    this.playerYaw = 0; // facing -Z
+    // Spawn on wide central 4-lane highway (or center origin on custom .glb map)
+    this.playerX = this.customWorld ? 0 : -3.4;
+    this.playerZ = this.customWorld ? 0 : -28;
+    this.playerY = this.world.groundHeightAt(this.playerX, this.playerZ) + 0.08;
+    this.playerYaw = Math.PI; // facing +Z (south toward Port Harbor & bridges)
     this.playerVx = 0;
     this.playerVz = 0;
     this.playerSteerAngle = 0;
@@ -447,9 +630,9 @@ export class BattleDriveEngine {
     this.chassisBobVel = 0;
     _smoothNormal.set(0, 1, 0);
 
-    // Snap camera behind player
-    this.camera.position.set(this.playerX, this.playerY + 4.4, this.playerZ + 11.5);
-    this.camera.lookAt(this.playerX, this.playerY + 1.4, this.playerZ - 12);
+    // Snap camera behind player looking toward the shimmering ocean channel & bridges
+    this.camera.position.set(this.playerX, this.playerY + 4.4, this.playerZ - 11.8);
+    this.camera.lookAt(this.playerX, this.playerY + 1.4, this.playerZ + 18);
 
     // Schedule first air-drop quickly so player sees the plane & red flare right away!
     this.supplyState.active = false;
@@ -547,7 +730,8 @@ export class BattleDriveEngine {
 
     for (let i = 0; i < RIVAL_COUNT; i++) {
       const id = types[i % types.length];
-      const road = roadChoices[i < 4 ? 0 : i < 6 ? 1 + (i % 2) : 3 + (i % 2)];
+      const rawIdx = i < 4 ? 0 : i < 6 ? 1 + (i % 2) : 3 + (i % 2);
+      const road = roadChoices[rawIdx % roadChoices.length];
       const rig = buildVehicleModel(id, this.textures, colors[i % colors.length]);
       this.scene.add(rig.root);
 
@@ -762,6 +946,9 @@ export class BattleDriveEngine {
       this.hitFlash = Math.max(0, this.hitFlash - rawDt * 2.4);
     }
 
+    // Animate golden-hour ocean ripples continuously
+    this.world.updateWater(now * 0.001);
+
     if (this.mode === 'menu') {
       this.updateMenuPreview(rawDt);
     } else if (this.mode === 'playing') {
@@ -965,18 +1152,23 @@ export class BattleDriveEngine {
     this.playerZ += moveZ;
     this.distanceMeters += Math.hypot(moveX, moveZ);
 
-    // Natural perimeter mountain boundary (gently pushes back before entering steep cliffs)
-    const rDist = Math.hypot(this.playerX, this.playerZ);
-    if (rDist > this.world.playableRadius - 8) {
-      const pullX = this.playerX / rDist;
-      const pullZ = this.playerZ / rDist;
-      this.playerX = pullX * (this.world.playableRadius - 8);
-      this.playerZ = pullZ * (this.world.playableRadius - 8);
-      const vn = this.playerVx * pullX + this.playerVz * pullZ;
-      if (vn > 0) {
-        this.playerVx -= pullX * vn * 1.35;
-        this.playerVz -= pullZ * vn * 1.35;
-      }
+    // Natural island boundary + shallow water shoreline pushback (bridges stay fully drivable!)
+    const maxCoord = this.world.playableHalfSize;
+    if (Math.abs(this.playerX) > maxCoord) {
+      this.playerX = Math.sign(this.playerX) * maxCoord;
+      this.playerVx *= -0.4;
+    }
+    if (Math.abs(this.playerZ) > maxCoord) {
+      this.playerZ = Math.sign(this.playerZ) * maxCoord;
+      this.playerVz *= -0.4;
+    }
+    if (this.world.isDeepWater(this.playerX, this.playerZ)) {
+      // Push gently back toward shore with sea spray splash
+      this.playerX -= moveX * 1.45;
+      this.playerZ -= moveZ * 1.45;
+      this.playerVx *= -0.35;
+      this.playerVz *= -0.35;
+      this.particles.spawnDust(this.playerX, this.world.waterLevel + 0.5, this.playerZ, 0, 3.2, 0, 0xd8eef5, 1.0, 3.6, 0.72, 1.05);
     }
 
     // World static obstacle collision (buildings, towers, rocks, trees, barriers)
@@ -1019,25 +1211,46 @@ export class BattleDriveEngine {
       }
     }
 
-    // Ground height & surface normal alignment
-    const targetY = this.world.groundHeightAt(this.playerX, this.playerZ) + 0.08;
+    // Flexible 4-wheel terrain sampling (smooth bridge ramps & bumpy off-road hill climbing!)
+    const hWB = p.wheelBase * 0.5;
+    const hTW = p.trackWidth * 0.5;
+    const flX = this.playerX + nFwdX * hWB - nRightX * hTW;
+    const flZ = this.playerZ + nFwdZ * hWB - nRightZ * hTW;
+    const frX = this.playerX + nFwdX * hWB + nRightX * hTW;
+    const frZ = this.playerZ + nFwdZ * hWB + nRightZ * hTW;
+    const rlX = this.playerX - nFwdX * hWB - nRightX * hTW;
+    const rlZ = this.playerZ - nFwdZ * hWB - nRightZ * hTW;
+    const rrX = this.playerX - nFwdX * hWB + nRightX * hTW;
+    const rrZ = this.playerZ - nFwdZ * hWB + nRightZ * hTW;
+    const hFL = this.world.groundHeightAt(flX, flZ);
+    const hFR = this.world.groundHeightAt(frX, frZ);
+    const hRL = this.world.groundHeightAt(rlX, rlZ);
+    const hRR = this.world.groundHeightAt(rrX, rrZ);
+
+    const targetY = (hFL + hFR + hRL + hRR) * 0.25 + 0.08;
     const prevY = this.playerY;
-    this.playerY = THREE.MathUtils.damp(this.playerY, targetY, 24, dt);
+    this.playerY = THREE.MathUtils.damp(this.playerY, targetY, 22, dt);
     const verticalVel = (this.playerY - prevY) / Math.max(0.001, dt);
 
-    this.world.groundNormalAt(this.playerX, this.playerZ, _normal);
-    _smoothNormal.lerp(_normal, 1 - Math.exp(-10 * dt)).normalize();
+    // Exact surface plane normal from 4 tire contacts
+    const pitchSlope = ((hFL + hFR) - (hRL + hRR)) * 0.5;
+    const rollSlope = ((hFR + hRR) - (hFL + hRL)) * 0.5;
+    _v1.set(nFwdX * p.wheelBase, pitchSlope, nFwdZ * p.wheelBase);
+    _v2.set(nRightX * p.trackWidth, rollSlope, nRightZ * p.trackWidth);
+    _normal.crossVectors(_v2, _v1).normalize();
+    if (_normal.y < 0) _normal.negate();
+    _smoothNormal.lerp(_normal, 1 - Math.exp(-11 * dt)).normalize();
 
     // Update suspension pitch, roll & bounce (Buggy bounces eagerly on terrain!)
-    const targetPitch = -accel * 0.0028 * p.bodyPitchFactor * 14;
-    const targetRoll = THREE.MathUtils.clamp(-lateralSpeed * 0.015 * p.bodyRollFactor * 12, -0.18, 0.18);
-    this.chassisPitch = THREE.MathUtils.damp(this.chassisPitch, THREE.MathUtils.clamp(targetPitch, -0.12, 0.12), 8, dt);
-    this.chassisRoll = THREE.MathUtils.damp(this.chassisRoll, targetRoll, 9, dt);
+    const targetPitch = -accel * 0.003 * p.bodyPitchFactor * 14;
+    const targetRoll = THREE.MathUtils.clamp(-lateralSpeed * 0.016 * p.bodyRollFactor * 12, -0.2, 0.2);
+    this.chassisPitch = THREE.MathUtils.damp(this.chassisPitch, THREE.MathUtils.clamp(targetPitch, -0.14, 0.14), 8.5, dt);
+    this.chassisRoll = THREE.MathUtils.damp(this.chassisRoll, targetRoll, 9.5, dt);
 
-    const terrainBump = (Math.abs(verticalVel) * 0.04 + (isOffroad ? Math.sin(performance.now() * 0.032) * 0.012 * speedFactor : 0)) * p.suspensionBounce;
+    const terrainBump = (Math.abs(verticalVel) * 0.045 + (isOffroad ? Math.sin(performance.now() * 0.032) * 0.014 * speedFactor : 0)) * p.suspensionBounce;
     const springF = -p.suspensionStiffness * this.chassisBob - p.suspensionDamping * this.chassisBobVel;
-    this.chassisBobVel += (springF + terrainBump * 12) * dt;
-    this.chassisBob = THREE.MathUtils.clamp(this.chassisBob + this.chassisBobVel * dt, -0.18, 0.22);
+    this.chassisBobVel += (springF + terrainBump * 13) * dt;
+    this.chassisBob = THREE.MathUtils.clamp(this.chassisBob + this.chassisBobVel * dt, -0.2, 0.24);
 
     // Apply transforms to vehicle model
     this.playerRig.root.position.set(this.playerX, this.playerY, this.playerZ);
@@ -1048,19 +1261,23 @@ export class BattleDriveEngine {
     this.playerRig.body.position.y = this.chassisBob;
     this.playerRig.body.rotation.set(this.chassisPitch, 0, this.chassisRoll);
 
-    // Front wheel steering visuals & rolling wheel spin
-    this.playerSteerAngle = THREE.MathUtils.damp(this.playerSteerAngle, steerInput * 0.48, 12, dt);
+    // Front wheel steering visuals, interior steering wheel & rolling wheel spin
+    this.playerSteerAngle = THREE.MathUtils.damp(this.playerSteerAngle, steerInput * 0.52, 13, dt);
     for (const pivot of this.playerRig.frontWheelPivots) {
       pivot.rotation.y = this.playerSteerAngle;
+    }
+    if (this.playerRig.steeringWheel) {
+      this.playerRig.steeringWheel.rotation.z = -this.playerSteerAngle * 2.2;
     }
     this.wheelSpinAngle += (forwardSpeed / p.wheelRadiusRear) * dt;
     for (const w of this.playerRig.wheelSpinners) {
       w.rotation.x = -this.wheelSpinAngle;
     }
 
-    // Dynamic brake light bloom intensity
+    // Dynamic brake light & reverse light bloom intensity
     const brakingVisual = brake > 0.1 || handbrake;
-    this.playerRig.brakeLightsMat.emissiveIntensity = brakingVisual ? 4.4 : 1.7;
+    this.playerRig.brakeLightsMat.emissiveIntensity = brakingVisual ? 4.6 : 1.7;
+    this.playerRig.reverseLightsMat.emissiveIntensity = forwardSpeed < -0.6 ? 3.4 : 0.1;
 
     // Speed & RPM calculation
     const speedKmh = Math.round(speedMag * 3.6);
@@ -1224,9 +1441,15 @@ export class BattleDriveEngine {
       this.score += banked;
       this.updateBestScore();
       this.audio.playBankDrift(this.driftMultiplier);
+      // Smooth drift-exit turbo kick!
+      const fwdX = -Math.sin(this.playerYaw);
+      const fwdZ = -Math.cos(this.playerYaw);
+      const kick = Math.min(7.5, 2.2 + this.driftMultiplier * 0.7);
+      this.playerVx += fwdX * kick;
+      this.playerVz += fwdZ * kick;
       this.showToast(
         `+${banked} DRIFT`,
-        this.driftMultiplier > 1 ? `×${this.driftMultiplier} combo banked` : 'Clean power-slide',
+        this.driftMultiplier > 1 ? `×${this.driftMultiplier} combo · Boost!` : 'Clean power-slide',
         'gold',
       );
     }
@@ -1623,9 +1846,21 @@ export class BattleDriveEngine {
     dom.removeEventListener('webglcontextlost', this.handleContextLost);
     dom.removeEventListener('webglcontextrestored', this.handleContextRestored);
 
+    Object.values(this.customVehicles).forEach((entry) => {
+      if (entry) {
+        this.scene.remove(entry.loaded.rig.root);
+        this.disposeVehicleRig(entry.loaded.rig, true);
+      }
+    });
+    this.customVehicles = {};
+
     this.audio.dispose();
     this.particles.dispose();
-    this.world.dispose();
+    if (this.customWorld) {
+      this.customWorld.dispose();
+      this.customWorld = null;
+    }
+    this.builtInWorld.dispose();
     this.textures.dispose();
     this.renderer.dispose();
     if (dom.parentNode === this.container) {
